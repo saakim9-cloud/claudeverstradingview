@@ -1,0 +1,207 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © saakim9
+
+//@version=6
+strategy("EURUSD Asia Sweep + BOS 5m [Akim]", overlay = true, default_qty_type = strategy.fixed, default_qty_value = 100000, initial_capital = 100000, commission_type = strategy.commission.percent, commission_value = 0.0035, pyramiding = 0, margin_long = 1, margin_short = 1)
+
+// ── Inputs (heures de Dubaï : 09:00 Dubaï = 06:00 Paris en hiver)
+tz        = input.string("Asia/Dubai", "Fuseau horaire")
+asiaSess  = input.session("0500-0900", "Session Asie (range)")
+trackSess = input.session("0900-1300", "Suivi du sweep (après Asie)")
+win1      = input.session("0900-1000", "Fenêtre 1 : 1re heure après Asie")
+useWin2   = input.bool(true, "Activer fenêtre 2 : 1re heure de Londres")
+win2      = input.session("1200-1300", "Fenêtre 2")
+useFlat   = input.bool(false, "Clôture forcée à heure fixe")
+flatH     = input.int(13, "Clôture - heure")
+flatM     = input.int(0, "Clôture - minute")
+biasMode  = input.string("4H structure", "Biais", options = ["4H structure", "4H EMA50", "None"])
+pivLen    = input.int(2, "Pivot BOS (barres de chaque côté)")
+rr        = input.float(2.0, "Objectif (R)", step = 0.25)
+tpMode    = input.string("Fixe (points)", "Take profit", options = ["Fixe (points)", "2R", "Extrême Asie opposé", "Le plus proche des deux"])
+slMode    = input.string("Fixe (points)", "Stop loss", options = ["Fixe (points)", "Extrême du sweep", "Dernier swing"])
+tpPts     = input.int(100, "TP fixe (points = ticks, 10 points = 1 pip)", minval = 1)
+slPts     = input.int(150, "SL fixe (points = ticks, 10 points = 1 pip)", minval = 1)
+bufPips   = input.float(0.5, "Buffer stop (pips)", step = 0.1)
+maxTrades = input.int(1, "Trades max par jour", minval = 1)
+
+gN        = "Filtre news (USD / EUR, impact fort)"
+newsMode  = input.string("Fenêtre autour de la news", "Filtre news", options = ["Désactivé", "Fenêtre autour de la news", "Journée entière"], group = gN)
+newsBef   = input.int(30, "Minutes avant la news", minval = 0, group = gN)
+newsAft   = input.int(60, "Minutes après la news", minval = 0, group = gN)
+newsFlat  = input.bool(false, "Fermer la position avant la news", group = gN)
+
+pip = syminfo.mintick * 10
+buf = bufPips * pip
+
+// ── Calendrier news impact fort US / EU / DE (UTC, ms) — 30/06/2026 → 17/12/2026, source TradingView
+var array<int> newsT = array.from(
+     1782806100000, 1782820800000, 1782828000000, 1782896400000, 1782914400000, 1782995400000,
+     1783346400000, 1783576800000, 1783605600000, 1784032200000, 1784118600000, 1784205000000,
+     1784291400000, 1784296800000, 1784624400000, 1784808900000, 1784872800000, 1784878200000,
+     1785139200000, 1785155400000, 1785348000000, 1785398400000, 1785402000000, 1785412800000,
+     1785414600000, 1785484500000, 1785488400000, 1785765600000, 1785852000000, 1785938400000,
+     1786082400000, 1786105800000, 1786456800000, 1786537800000, 1786624200000, 1786710600000,
+     1786716000000, 1787043600000, 1787056200000, 1787297400000, 1787644800000, 1787747400000,
+     1787810400000, 1787903700000, 1788177600000, 1788253200000, 1788271200000, 1788444000000,
+     1788525000000, 1788847200000, 1789042500000, 1789043400000, 1789048800000, 1789129800000,
+     1789135200000, 1789462800000, 1789561800000, 1789581600000, 1789648200000, 1790148600000,
+     1790236800000, 1790316000000, 1790339400000, 1790690400000, 1790754900000, 1790769600000,
+     1790771400000, 1790863200000, 1790931600000, 1790944200000, 1791208800000, 1791439200000,
+     1791554400000, 1791900000000, 1791981000000, 1792067400000, 1792486800000, 1792499400000,
+     1792740600000, 1793005200000, 1793104200000, 1793170800000, 1793210400000, 1793277000000,
+     1793279700000, 1793350500000, 1793350800000, 1793354400000, 1793365200000, 1793631600000,
+     1793718000000, 1793786400000, 1793804400000, 1793971800000, 1793977200000, 1794207600000,
+     1794317400000, 1794495600000, 1794576600000, 1794909600000, 1794922200000, 1795008600000,
+     1795422600000, 1795510800000, 1795613400000, 1795676400000, 1795769700000, 1796043600000,
+     1796119200000, 1796137200000, 1796310000000, 1796391000000, 1796396400000, 1796799600000,
+     1796828400000, 1796842800000, 1796909400000, 1797328800000, 1797341400000, 1797409800000,
+     1797427800000, 1797498000000, 1797513300000, 1797514200000)
+
+newsBlocked() =>
+    bool blocked = false
+    if newsMode != "Désactivé"
+        tBar0 = time
+        tBar1 = time_close
+        dayKey = year(time, "America/New_York") * 10000 + month(time, "America/New_York") * 100 + dayofmonth(time, "America/New_York")
+        for t in newsT
+            if newsMode == "Journée entière"
+                if year(t, "America/New_York") * 10000 + month(t, "America/New_York") * 100 + dayofmonth(t, "America/New_York") == dayKey
+                    blocked := true
+                    break
+            else
+                if tBar1 >= t - newsBef * 60000 and tBar0 <= t + newsAft * 60000
+                    blocked := true
+                    break
+    blocked
+
+newsSoon() =>
+    bool soon = false
+    for t in newsT
+        if time_close < t and time_close >= t - newsBef * 60000
+            soon := true
+            break
+    soon
+
+noNews = not newsBlocked()
+
+// ── Biais 4H (bougie 4H clôturée, sans repaint)
+f_structBias() =>
+    ph = ta.pivothigh(high, 3, 3)
+    pl = ta.pivotlow(low, 3, 3)
+    var float lastPH = na
+    var float lastPL = na
+    var int b = 0
+    if not na(ph)
+        lastPH := ph
+    if not na(pl)
+        lastPL := pl
+    if not na(lastPH) and close > lastPH
+        b := 1
+    if not na(lastPL) and close < lastPL
+        b := -1
+    b
+
+f_emaBias() =>
+    close > ta.ema(close, 50) ? 1 : -1
+
+structBias = request.security(syminfo.tickerid, "240", f_structBias()[1], lookahead = barmerge.lookahead_on)
+emaBias    = request.security(syminfo.tickerid, "240", f_emaBias()[1], lookahead = barmerge.lookahead_on)
+bias = biasMode == "4H structure" ? structBias : biasMode == "4H EMA50" ? emaBias : 0
+
+// ── Sessions
+inAsia  = not na(time(timeframe.period, asiaSess, tz))
+inTrack = not na(time(timeframe.period, trackSess, tz))
+inW1    = not na(time(timeframe.period, win1, tz))
+inW2    = useWin2 and not na(time(timeframe.period, win2, tz))
+inEntry = inW1 or inW2
+nowMin  = hour(time, tz) * 60 + minute(time, tz)
+
+var float asiaH = na
+var float asiaL = na
+var int   asiaStart = na
+var bool  sweptH = false
+var bool  sweptL = false
+var float hiSince = na
+var float loSince = na
+var int   tradesToday = 0
+
+if inAsia and not inAsia[1]
+    asiaH := high
+    asiaL := low
+    asiaStart := time
+    sweptH := false
+    sweptL := false
+    hiSince := na
+    loSince := na
+    tradesToday := 0
+else if inAsia
+    asiaH := math.max(asiaH, high)
+    asiaL := math.min(asiaL, low)
+
+if inTrack and not na(asiaH)
+    hiSince := na(hiSince) ? high : math.max(hiSince, high)
+    loSince := na(loSince) ? low : math.min(loSince, low)
+    if high > asiaH
+        sweptH := true
+    if low < asiaL
+        sweptL := true
+
+// ── Structure LTF (derniers pivots confirmés)
+pl5 = ta.pivotlow(low, pivLen, pivLen)
+ph5 = ta.pivothigh(high, pivLen, pivLen)
+var float lastPL5 = na
+var int   lastPL5T = na
+var float lastPH5 = na
+var int   lastPH5T = na
+if not na(pl5)
+    lastPL5  := pl5
+    lastPL5T := time[pivLen]
+if not na(ph5)
+    lastPH5  := ph5
+    lastPH5T := time[pivLen]
+
+isFlat   = strategy.position_size == 0
+canTrade = inEntry and isFlat and tradesToday < maxTrades and not na(asiaStart) and noNews
+
+shortBias = biasMode == "None" or bias == -1
+longBias  = biasMode == "None" or bias == 1
+
+shortSig = canTrade and shortBias and sweptH and not na(lastPL5) and lastPL5T >= asiaStart and close < lastPL5 and close[1] >= lastPL5
+longSig  = canTrade and longBias and sweptL and not na(lastPH5) and lastPH5T >= asiaStart and close > lastPH5 and close[1] <= lastPH5
+
+slDist = slPts * syminfo.mintick
+tpDist = tpPts * syminfo.mintick
+
+if shortSig
+    sl = slMode == "Fixe (points)" ? close + slDist : (slMode == "Dernier swing" and not na(lastPH5) and lastPH5 > close ? lastPH5 : hiSince) + buf
+    risk = sl - close
+    tpR  = close - rr * risk
+    tp   = tpMode == "Fixe (points)" ? close - tpDist : tpMode == "2R" ? tpR : tpMode == "Extrême Asie opposé" ? asiaL : math.max(tpR, asiaL)
+    if risk > 0 and tp < close
+        strategy.entry("S", strategy.short)
+        strategy.exit("XS", "S", stop = sl, limit = tp)
+        tradesToday += 1
+
+if longSig and not shortSig
+    sl = slMode == "Fixe (points)" ? close - slDist : (slMode == "Dernier swing" and not na(lastPL5) and lastPL5 < close ? lastPL5 : loSince) - buf
+    risk = close - sl
+    tpR  = close + rr * risk
+    tp   = tpMode == "Fixe (points)" ? close + tpDist : tpMode == "2R" ? tpR : tpMode == "Extrême Asie opposé" ? asiaH : math.min(tpR, asiaH)
+    if risk > 0 and tp > close
+        strategy.entry("L", strategy.long)
+        strategy.exit("XL", "L", stop = sl, limit = tp)
+        tradesToday += 1
+
+if newsFlat and newsMode != "Désactivé" and strategy.position_size != 0 and newsSoon()
+    strategy.close_all("Sortie avant news", immediately = true)
+
+if useFlat and strategy.position_size != 0 and not inTrack and nowMin >= flatH * 60 + flatM
+    strategy.close_all("Clôture horaire", immediately = true)
+
+// ── Visuel
+plot(not inAsia ? asiaH : na, "Asie haut", color.teal, style = plot.style_linebr)
+plot(not inAsia ? asiaL : na, "Asie bas", color.maroon, style = plot.style_linebr)
+bgcolor(inAsia ? color.new(color.blue, 92) : na)
+bgcolor(inEntry ? color.new(color.orange, 90) : na)
+bgcolor(bias == 1 ? color.new(color.green, 96) : bias == -1 ? color.new(color.red, 96) : na)
+bgcolor(not noNews ? color.new(color.purple, 80) : na, title = "Zone news bloquée")

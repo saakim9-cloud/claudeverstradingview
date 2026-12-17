@@ -1,0 +1,136 @@
+//@version=5
+// US30 — Trendline Break + Order Block Retest (multi-timeframe filter)
+// Setup :
+//   1. Trendline built from the last two pivots (rising lows for a short, falling highs for a long)
+//   2. Close beyond the trendline = structure break
+//   3. Zone = last opposite candle before the break (order block)
+//   4. Entry when price returns into the zone and rejects it (candle closing in the trade direction)
+//   5. Filter: higher timeframes aligned (close vs EMA on each one)
+//   SL beyond the zone + ATR buffer, TP = fixed R:R
+strategy(
+     title             = "US30 Trendline Break + Retest",
+     overlay           = true,
+     default_qty_type  = strategy.percent_of_equity,
+     default_qty_value = 5,
+     commission_type   = strategy.commission.percent,
+     commission_value  = 0.01,
+     slippage          = 2
+ )
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+pivot_len   = input.int(5,  "Pivot Length",                 minval=1, group="Trendline")
+ob_lookback = input.int(10, "Order Block Lookback (bars)",  minval=1, group="Zone")
+max_wait    = input.int(20, "Max Bars to Wait for Retest",  minval=1, group="Zone")
+htf1        = input.timeframe("60",  "Filter TF 1",         group="Multi-Timeframe")
+htf2        = input.timeframe("240", "Filter TF 2",         group="Multi-Timeframe")
+ema_len     = input.int(50, "Bias EMA Length",              minval=1, group="Multi-Timeframe")
+use_filter  = input.bool(true, "Require HTF Alignment",     group="Multi-Timeframe")
+rr          = input.float(2.0, "Risk:Reward",   step=0.1,   group="Risk Management")
+sl_buf_mult = input.float(0.3, "SL Buffer (ATR x)", step=0.1, group="Risk Management")
+atr_len     = input.int(14, "ATR Length",                   group="Risk Management")
+
+atr = ta.atr(atr_len)
+
+// ─── HIGHER-TIMEFRAME BIAS (non-repainting: previous closed HTF bar) ─────────
+htf_bias(tf) => request.security(syminfo.tickerid, tf, (close > ta.ema(close, ema_len) ? 1 : -1)[1], lookahead=barmerge.lookahead_on)
+bias1 = htf_bias(htf1)
+bias2 = htf_bias(htf2)
+htf_bull = not use_filter or (bias1 == 1  and bias2 == 1)
+htf_bear = not use_filter or (bias1 == -1 and bias2 == -1)
+
+// ─── TRENDLINES FROM PIVOTS ───────────────────────────────────────────────────
+pl = ta.pivotlow(low,  pivot_len, pivot_len)
+ph = ta.pivothigh(high, pivot_len, pivot_len)
+
+var float pl1_y = na, var int pl1_x = na, var float pl2_y = na, var int pl2_x = na
+var float ph1_y = na, var int ph1_x = na, var float ph2_y = na, var int ph2_x = na
+var bool  up_tl_used = true, var bool dn_tl_used = true
+
+if not na(pl)
+    pl1_y := pl2_y, pl1_x := pl2_x
+    pl2_y := pl,    pl2_x := bar_index - pivot_len
+    up_tl_used := false
+if not na(ph)
+    ph1_y := ph2_y, ph1_x := ph2_x
+    ph2_y := ph,    ph2_x := bar_index - pivot_len
+    dn_tl_used := false
+
+rising_tl  = not na(pl1_y) and pl2_y > pl1_y   // higher lows  -> support line
+falling_tl = not na(ph1_y) and ph2_y < ph1_y   // lower highs  -> resistance line
+
+up_tl = rising_tl  ? pl2_y + (pl2_y - pl1_y) / (pl2_x - pl1_x) * (bar_index - pl2_x) : na
+dn_tl = falling_tl ? ph2_y + (ph2_y - ph1_y) / (ph2_x - ph1_x) * (bar_index - ph2_x) : na
+
+bear_break = rising_tl  and not up_tl_used and close < up_tl and close[1] >= up_tl[1]
+bull_break = falling_tl and not dn_tl_used and close > dn_tl and close[1] <= dn_tl[1]
+
+// ─── ZONE AFTER BREAK (last opposite candle = order block) ───────────────────
+var float zone_top = na, var float zone_bot = na
+var int   setup_dir = 0      // -1 waiting for short retest, 1 waiting for long retest
+var int   setup_bar = na
+
+if bear_break
+    up_tl_used := true
+    for i = 1 to ob_lookback
+        if close[i] > open[i]
+            zone_top := high[i], zone_bot := low[i], setup_dir := -1, setup_bar := bar_index
+            break
+if bull_break
+    dn_tl_used := true
+    for i = 1 to ob_lookback
+        if close[i] < open[i]
+            zone_top := high[i], zone_bot := low[i], setup_dir := 1, setup_bar := bar_index
+            break
+
+// Invalidate: expired, or price closed through the zone
+if setup_dir != 0 and not (bear_break or bull_break)
+    expired = bar_index - setup_bar > max_wait
+    broken  = setup_dir == -1 ? close > zone_top : close < zone_bot
+    if expired or broken
+        setup_dir := 0
+
+// ─── ENTRY: RETEST + REJECTION ────────────────────────────────────────────────
+is_new_setup = bar_index == setup_bar
+short_signal = setup_dir == -1 and not is_new_setup and high >= zone_bot and close < zone_bot and close < open and htf_bear and strategy.position_size == 0
+long_signal  = setup_dir == 1  and not is_new_setup and low  <= zone_top and close > zone_top and close > open and htf_bull and strategy.position_size == 0
+
+if short_signal
+    sl = zone_top + atr * sl_buf_mult
+    tp = close - (sl - close) * rr
+    strategy.entry("Short", strategy.short, comment="SELL")
+    strategy.exit("Exit Short", "Short", stop=sl, limit=tp)
+    setup_dir := 0
+
+if long_signal
+    sl = zone_bot - atr * sl_buf_mult
+    tp = close + (close - sl) * rr
+    strategy.entry("Long", strategy.long, comment="BUY")
+    strategy.exit("Exit Long", "Long", stop=sl, limit=tp)
+    setup_dir := 0
+
+// ─── PLOTS ────────────────────────────────────────────────────────────────────
+plot(up_tl, title="Rising Trendline",  color=color.new(color.yellow, 0), linewidth=2, style=plot.style_linebr)
+plot(dn_tl, title="Falling Trendline", color=color.new(color.aqua,   0), linewidth=2, style=plot.style_linebr)
+plot(setup_dir != 0 ? zone_top : na, title="Zone Top",    color=color.new(setup_dir == -1 ? color.red : color.green, 0), style=plot.style_linebr)
+plot(setup_dir != 0 ? zone_bot : na, title="Zone Bottom", color=color.new(setup_dir == -1 ? color.red : color.green, 0), style=plot.style_linebr)
+
+plotshape(bear_break, title="Bearish Break", style=shape.xcross, location=location.abovebar, color=color.new(color.orange, 0), size=size.tiny)
+plotshape(bull_break, title="Bullish Break", style=shape.xcross, location=location.belowbar, color=color.new(color.orange, 0), size=size.tiny)
+plotshape(short_signal, title="SELL Signal", style=shape.labeldown, location=location.abovebar,
+          color=color.new(color.red, 0),   textcolor=color.white, text="SELL", size=size.normal)
+plotshape(long_signal,  title="BUY Signal",  style=shape.labelup,   location=location.belowbar,
+          color=color.new(color.green, 0), textcolor=color.white, text="BUY",  size=size.normal)
+
+// ─── HTF BIAS TABLE ───────────────────────────────────────────────────────────
+var table info = table.new(position.top_right, 2, 3,
+     bgcolor      = color.new(color.black, 80),
+     border_color = color.new(color.white, 60),
+     border_width = 1)
+
+if barstate.islast
+    table.cell(info, 0, 0, "TF",   text_color=color.silver, text_size=size.small)
+    table.cell(info, 1, 0, "Bias", text_color=color.silver, text_size=size.small)
+    table.cell(info, 0, 1, htf1,   text_color=color.white,  text_size=size.small)
+    table.cell(info, 1, 1, bias1 == 1 ? "BULL" : "BEAR", text_color=color.white, bgcolor=bias1 == 1 ? color.green : color.red, text_size=size.small)
+    table.cell(info, 0, 2, htf2,   text_color=color.white,  text_size=size.small)
+    table.cell(info, 1, 2, bias2 == 1 ? "BULL" : "BEAR", text_color=color.white, bgcolor=bias2 == 1 ? color.green : color.red, text_size=size.small)

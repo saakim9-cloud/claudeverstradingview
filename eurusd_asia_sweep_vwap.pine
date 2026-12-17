@@ -1,0 +1,294 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © saakim9
+
+//@version=6
+indicator("EURUSD Asia Sweep + VWAP 2en1 [Akim]", overlay = true, max_labels_count = 200, max_lines_count = 300, max_boxes_count = 100)
+
+// ─────────────────────────── Sessions (heures de Dubaï, comme la stratégie d'origine)
+gS        = "Sessions"
+tz        = input.string("Asia/Dubai", "Fuseau horaire", group = gS)
+asiaSess  = input.session("0500-0900", "Session Asie (range)", group = gS)
+trackSess = input.session("0900-1300", "Suivi du sweep (après Asie)", group = gS)
+win1      = input.session("0900-1000", "Fenêtre 1 : 1re heure après Asie", group = gS)
+useWin2   = input.bool(true, "Activer fenêtre 2", group = gS)
+win2      = input.session("1200-1300", "Fenêtre 2 : 1re heure de Londres", group = gS)
+maxSig    = input.int(1, "Signaux max par jour", minval = 1, group = gS)
+
+// ─────────────────────────── Setup
+gT        = "Setup sweep + BOS"
+biasMode  = input.string("4H structure", "Biais", options = ["4H structure", "4H EMA50", "None"], group = gT)
+pivLen    = input.int(2, "Pivot BOS (barres de chaque côté)", minval = 1, group = gT)
+
+// ─────────────────────────── VWAP
+gV        = "VWAP"
+vwSrc     = input.source(hlc3, "Source", group = gV)
+vwAnchor  = input.string("Jour", "Ancrage", options = ["Jour", "Semaine", "Début session Asie"], group = gV)
+showVW    = input.bool(true, "Afficher le VWAP", group = gV)
+showB1    = input.bool(true, "Bandes ±1σ", group = gV)
+showB2    = input.bool(false, "Bandes ±2σ", group = gV)
+vwMode    = input.string("Off", "Filtre VWAP sur les signaux", options = ["Off", "Avec VWAP", "Contre VWAP", "Avec VWAP + pente"], group = gV,
+     tooltip = "Avec VWAP : BUY seulement au-dessus du VWAP, SELL seulement en dessous.\nContre VWAP : l'inverse (sweep encore du mauvais côté).\nPente : le VWAP doit aussi monter (BUY) ou descendre (SELL) sur N barres.")
+slopeLen  = input.int(4, "Pente VWAP : barres", minval = 1, group = gV)
+showRej   = input.bool(false, "Marquer aussi les rebonds VWAP (info)", group = gV, tooltip = "Petit triangle quand le prix touche le VWAP et ferme du bon côté, après un BOS du jour.")
+
+// ─────────────────────────── Risque
+gR        = "Stop / Objectif"
+slMode    = input.string("Fixe (pips)", "Stop loss", options = ["Fixe (pips)", "Extrême du sweep", "Dernier swing"], group = gR)
+slPips    = input.float(15, "SL fixe (pips)", minval = 0.1, group = gR)
+tpMode    = input.string("Fixe (pips)", "Take profit", options = ["Fixe (pips)", "R multiple", "Extrême Asie opposé", "Le plus proche des deux", "VWAP bande opposée 1σ"], group = gR)
+tpPips    = input.float(10, "TP fixe (pips)", minval = 0.1, group = gR)
+rr        = input.float(2.0, "Objectif (R)", step = 0.25, group = gR)
+bufPips   = input.float(0.5, "Buffer stop (pips)", step = 0.1, group = gR)
+lineBars  = input.int(24, "Longueur des lignes SL/TP (barres)", minval = 1, group = gR)
+
+// ─────────────────────────── Affichage
+gD        = "Affichage"
+showBox   = input.bool(true, "Boîte range Asie", group = gD)
+showTbl   = input.bool(true, "Tableau d'état", group = gD)
+colBuy    = input.color(color.new(#00c853, 0), "Couleur BUY", group = gD)
+colSell   = input.color(color.new(#ff1744, 0), "Couleur SELL", group = gD)
+
+pip = syminfo.mintick * 10
+buf = bufPips * pip
+
+// ─────────────────────────── Biais 4H (bougie 4H clôturée, sans repaint)
+f_structBias() =>
+    ph = ta.pivothigh(high, 3, 3)
+    pl = ta.pivotlow(low, 3, 3)
+    var float lastPH = na
+    var float lastPL = na
+    var int b = 0
+    if not na(ph)
+        lastPH := ph
+    if not na(pl)
+        lastPL := pl
+    if not na(lastPH) and close > lastPH
+        b := 1
+    if not na(lastPL) and close < lastPL
+        b := -1
+    b
+
+f_emaBias() =>
+    close > ta.ema(close, 50) ? 1 : -1
+
+structBias = request.security(syminfo.tickerid, "240", f_structBias()[1], lookahead = barmerge.lookahead_on)
+emaBias    = request.security(syminfo.tickerid, "240", f_emaBias()[1], lookahead = barmerge.lookahead_on)
+bias = biasMode == "4H structure" ? structBias : biasMode == "4H EMA50" ? emaBias : 0
+
+// ─────────────────────────── Sessions
+inAsia  = not na(time(timeframe.period, asiaSess, tz))
+inTrack = not na(time(timeframe.period, trackSess, tz))
+inW1    = not na(time(timeframe.period, win1, tz))
+inW2    = useWin2 and not na(time(timeframe.period, win2, tz))
+inEntry = inW1 or inW2
+asiaOpen = inAsia and not inAsia[1]
+
+// ─────────────────────────── VWAP + bandes
+bool anchorChg = switch vwAnchor
+    "Jour"               => timeframe.change("D")
+    "Semaine"            => timeframe.change("W")
+    "Début session Asie" => asiaOpen
+[vw, vwUp1, vwLo1] = ta.vwap(vwSrc, anchorChg, 1.0)
+float sd   = vwUp1 - vw
+float vwUp2 = vw + 2 * sd
+float vwLo2 = vw - 2 * sd
+bool vwRising  = vw > vw[slopeLen]
+bool vwFalling = vw < vw[slopeLen]
+
+okVwL = switch vwMode
+    "Off"               => true
+    "Avec VWAP"         => close > vw
+    "Contre VWAP"       => close <= vw
+    "Avec VWAP + pente" => close > vw and vwRising
+okVwS = switch vwMode
+    "Off"               => true
+    "Avec VWAP"         => close < vw
+    "Contre VWAP"       => close >= vw
+    "Avec VWAP + pente" => close < vw and vwFalling
+
+vwCol = vwRising ? color.new(#2962ff, 0) : vwFalling ? color.new(#ff6d00, 0) : color.gray
+plot(showVW ? vw : na, "VWAP", vwCol, 2, style = plot.style_linebr)
+pU1 = plot(showB1 ? vwUp1 : na, "VWAP +1σ", color.new(#2962ff, 60), style = plot.style_linebr)
+pL1 = plot(showB1 ? vwLo1 : na, "VWAP -1σ", color.new(#2962ff, 60), style = plot.style_linebr)
+fill(pU1, pL1, color.new(#2962ff, 94), "Zone ±1σ")
+plot(showB2 ? vwUp2 : na, "VWAP +2σ", color.new(#9c27b0, 50), style = plot.style_linebr)
+plot(showB2 ? vwLo2 : na, "VWAP -2σ", color.new(#9c27b0, 50), style = plot.style_linebr)
+
+// ─────────────────────────── Range Asie et sweep
+var float asiaH = na
+var float asiaL = na
+var int   asiaStart = na
+var bool  sweptH = false
+var bool  sweptL = false
+var float hiSince = na
+var float loSince = na
+var int   sigToday = 0
+var int   bosDir = 0
+var box   asiaBox = na
+
+if asiaOpen
+    asiaH := high
+    asiaL := low
+    asiaStart := time
+    sweptH := false
+    sweptL := false
+    hiSince := na
+    loSince := na
+    sigToday := 0
+    bosDir := 0
+    if showBox
+        asiaBox := box.new(bar_index, high, bar_index, low, border_color = color.new(color.teal, 40), bgcolor = color.new(color.teal, 90))
+else if inAsia
+    asiaH := math.max(asiaH, high)
+    asiaL := math.min(asiaL, low)
+    if showBox and not na(asiaBox)
+        asiaBox.set_top(asiaH)
+        asiaBox.set_bottom(asiaL)
+        asiaBox.set_right(bar_index)
+
+bool newSweepH = false
+bool newSweepL = false
+if inTrack and not na(asiaH)
+    hiSince := na(hiSince) ? high : math.max(hiSince, high)
+    loSince := na(loSince) ? low : math.min(loSince, low)
+    if high > asiaH and not sweptH
+        sweptH := true
+        newSweepH := true
+    if low < asiaL and not sweptL
+        sweptL := true
+        newSweepL := true
+
+plot(not inAsia ? asiaH : na, "Asie haut", color.new(color.teal, 0), style = plot.style_linebr)
+plot(not inAsia ? asiaL : na, "Asie bas", color.new(color.maroon, 0), style = plot.style_linebr)
+plotshape(newSweepH, "Sweep haut Asie", shape.xcross, location.abovebar, color.new(colSell, 30), size = size.tiny)
+plotshape(newSweepL, "Sweep bas Asie", shape.xcross, location.belowbar, color.new(colBuy, 30), size = size.tiny)
+
+// ─────────────────────────── Structure LTF (derniers pivots confirmés)
+pl5 = ta.pivotlow(low, pivLen, pivLen)
+ph5 = ta.pivothigh(high, pivLen, pivLen)
+var float lastPL5 = na
+var int   lastPL5T = na
+var float lastPH5 = na
+var int   lastPH5T = na
+if not na(pl5)
+    lastPL5  := pl5
+    lastPL5T := time[pivLen]
+if not na(ph5)
+    lastPH5  := ph5
+    lastPH5T := time[pivLen]
+
+// ─────────────────────────── Signaux (sur bougie clôturée)
+canSig    = inEntry and sigToday < maxSig and not na(asiaStart)
+shortBias = biasMode == "None" or bias == -1
+longBias  = biasMode == "None" or bias == 1
+
+bosS = sweptH and not na(lastPL5) and lastPL5T >= asiaStart and close < lastPL5 and close[1] >= lastPL5
+bosL = sweptL and not na(lastPH5) and lastPH5T >= asiaStart and close > lastPH5 and close[1] <= lastPH5
+
+sellSig = canSig and shortBias and okVwS and bosS and barstate.isconfirmed
+buySig  = canSig and longBias and okVwL and bosL and barstate.isconfirmed and not sellSig
+
+// Setups bloqués uniquement par le filtre VWAP (pour comparer à l'œil)
+blockedS = canSig and shortBias and bosS and not okVwS and barstate.isconfirmed
+blockedL = canSig and longBias and bosL and not okVwL and barstate.isconfirmed
+
+f_draw(int dir, float entry, float sl, float tp) =>
+    color c = dir == 1 ? colBuy : colSell
+    float risk = math.abs(entry - sl)
+    float rrNow = risk > 0 ? math.abs(tp - entry) / risk : na
+    string vwTxt = close > vw ? "au-dessus VWAP" : "sous VWAP"
+    string txt = (dir == 1 ? "BUY" : "SELL") + "\nEntrée " + str.tostring(entry, format.mintick) +
+         "\nSL " + str.tostring(sl, format.mintick) + " (" + str.tostring(risk / pip, "#.#") + " pips)" +
+         "\nTP " + str.tostring(tp, format.mintick) + " (" + str.tostring(rrNow, "#.##") + "R)" +
+         "\n" + vwTxt
+    label.new(bar_index, dir == 1 ? low : high, txt, style = dir == 1 ? label.style_label_up : label.style_label_down,
+         color = c, textcolor = color.white, size = size.small)
+    line.new(bar_index, entry, bar_index + lineBars, entry, color = color.new(color.gray, 0), style = line.style_dotted)
+    line.new(bar_index, sl, bar_index + lineBars, sl, color = color.new(colSell, 0), width = 2)
+    line.new(bar_index, tp, bar_index + lineBars, tp, color = color.new(colBuy, 0), width = 2)
+
+var float lastEntry = na
+var float lastSL = na
+var float lastTP = na
+var int   lastDir = 0
+
+if sellSig
+    float entry = close
+    float sl = slMode == "Fixe (pips)" ? entry + slPips * pip : (slMode == "Dernier swing" and not na(lastPH5) and lastPH5 > entry ? lastPH5 : hiSince) + buf
+    float risk = sl - entry
+    float tpR = entry - rr * risk
+    float tp = switch tpMode
+        "Fixe (pips)"             => entry - tpPips * pip
+        "R multiple"              => tpR
+        "Extrême Asie opposé"     => asiaL
+        "Le plus proche des deux" => math.max(tpR, asiaL)
+        "VWAP bande opposée 1σ"   => vwLo1
+    if risk > 0 and tp < entry
+        f_draw(-1, entry, sl, tp)
+        sigToday += 1
+        bosDir := -1
+        lastEntry := entry
+        lastSL := sl
+        lastTP := tp
+        lastDir := -1
+        alert("EURUSD SELL (Asia sweep + BOS) @ " + str.tostring(entry, format.mintick) + " | SL " + str.tostring(sl, format.mintick) + " | TP " + str.tostring(tp, format.mintick), alert.freq_once_per_bar_close)
+
+if buySig
+    float entry = close
+    float sl = slMode == "Fixe (pips)" ? entry - slPips * pip : (slMode == "Dernier swing" and not na(lastPL5) and lastPL5 < entry ? lastPL5 : loSince) - buf
+    float risk = entry - sl
+    float tpR = entry + rr * risk
+    float tp = switch tpMode
+        "Fixe (pips)"             => entry + tpPips * pip
+        "R multiple"              => tpR
+        "Extrême Asie opposé"     => asiaH
+        "Le plus proche des deux" => math.min(tpR, asiaH)
+        "VWAP bande opposée 1σ"   => vwUp1
+    if risk > 0 and tp > entry
+        f_draw(1, entry, sl, tp)
+        sigToday += 1
+        bosDir := 1
+        lastEntry := entry
+        lastSL := sl
+        lastTP := tp
+        lastDir := 1
+        alert("EURUSD BUY (Asia sweep + BOS) @ " + str.tostring(entry, format.mintick) + " | SL " + str.tostring(sl, format.mintick) + " | TP " + str.tostring(tp, format.mintick), alert.freq_once_per_bar_close)
+
+plotshape(blockedS, "SELL bloqué par VWAP", shape.circle, location.abovebar, color.new(colSell, 60), size = size.tiny, text = "v")
+plotshape(blockedL, "BUY bloqué par VWAP", shape.circle, location.belowbar, color.new(colBuy, 60), size = size.tiny, text = "v")
+
+// Rebond VWAP après un BOS du jour (information uniquement)
+rejL = showRej and bosDir == 1 and inTrack and low <= vw and close > vw and close > open and barstate.isconfirmed
+rejS = showRej and bosDir == -1 and inTrack and high >= vw and close < vw and close < open and barstate.isconfirmed
+plotshape(rejL, "Rebond VWAP haussier", shape.triangleup, location.belowbar, color.new(#2962ff, 0), size = size.tiny)
+plotshape(rejS, "Rebond VWAP baissier", shape.triangledown, location.abovebar, color.new(#ff6d00, 0), size = size.tiny)
+
+// ─────────────────────────── Fonds
+bgcolor(inAsia ? color.new(color.blue, 94) : na, title = "Session Asie")
+bgcolor(inEntry ? color.new(color.orange, 92) : na, title = "Fenêtre d'entrée")
+
+// ─────────────────────────── Alertes (menu « Créer une alerte »)
+alertcondition(buySig, "BUY Asia sweep + BOS", "EURUSD BUY : sweep bas Asie + BOS haussier")
+alertcondition(sellSig, "SELL Asia sweep + BOS", "EURUSD SELL : sweep haut Asie + BOS baissier")
+alertcondition(newSweepH or newSweepL, "Sweep du range Asie", "EURUSD : le range Asie vient d'être sweepé")
+alertcondition(rejL or rejS, "Rebond VWAP", "EURUSD : rebond sur le VWAP dans le sens du BOS")
+
+// ─────────────────────────── Tableau d'état
+var table tb = table.new(position.top_right, 2, 6, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTbl and barstate.islast
+    string bTxt = bias == 1 ? "Haussier" : bias == -1 ? "Baissier" : "Neutre"
+    string sTxt = sweptH and sweptL ? "Haut + Bas" : sweptH ? "Haut" : sweptL ? "Bas" : "Aucun"
+    string vTxt = (close > vw ? "Au-dessus" : "En dessous") + (vwRising ? " / monte" : vwFalling ? " / baisse" : " / plat")
+    string lTxt = lastDir == 0 ? "-" : (lastDir == 1 ? "BUY " : "SELL ") + str.tostring(lastEntry, format.mintick)
+    table.cell(tb, 0, 0, "Biais 4H", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 0, bTxt, text_color = bias == 1 ? colBuy : bias == -1 ? colSell : color.gray, text_size = size.small)
+    table.cell(tb, 0, 1, "Range Asie", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 1, na(asiaH) ? "-" : str.tostring((asiaH - asiaL) / pip, "#.#") + " pips", text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 2, "Sweep", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 2, sTxt, text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 3, "Prix / VWAP", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 3, vTxt, text_color = close > vw ? colBuy : colSell, text_size = size.small)
+    table.cell(tb, 0, 4, "Filtre VWAP", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 4, vwMode, text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 5, "Dernier signal", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 5, lTxt, text_color = lastDir == 1 ? colBuy : lastDir == -1 ? colSell : color.gray, text_size = size.small)

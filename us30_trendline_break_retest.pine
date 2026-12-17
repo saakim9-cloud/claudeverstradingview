@@ -28,6 +28,11 @@ use_filter  = input.bool(true, "Require HTF Alignment",     group="Multi-Timefra
 rr          = input.float(2.0, "Risk:Reward",   step=0.1,   group="Risk Management")
 sl_buf_mult = input.float(0.3, "SL Buffer (ATR x)", step=0.1, group="Risk Management")
 atr_len     = input.int(14, "ATR Length",                   group="Risk Management")
+allow_long  = input.bool(false, "Allow Longs",              group="Filters")
+use_session = input.bool(false, "Trade Only in Session",    group="Filters")
+session     = input.session("0930-1600", "Session (New York time)", group="Filters")
+
+in_session = not use_session or not na(time(timeframe.period, session, "America/New_York"))
 
 atr = ta.atr(atr_len)
 
@@ -91,8 +96,8 @@ if setup_dir != 0 and not (bear_break or bull_break)
 
 // ─── ENTRY: RETEST + REJECTION ────────────────────────────────────────────────
 is_new_setup = bar_index == setup_bar
-short_signal = setup_dir == -1 and not is_new_setup and high >= zone_bot and close < zone_bot and close < open and htf_bear and strategy.position_size == 0
-long_signal  = setup_dir == 1  and not is_new_setup and low  <= zone_top and close > zone_top and close > open and htf_bull and strategy.position_size == 0
+short_signal = setup_dir == -1 and not is_new_setup and high >= zone_bot and close < zone_bot and close < open and htf_bear and in_session and strategy.position_size == 0
+long_signal  = setup_dir == 1  and not is_new_setup and low  <= zone_top and close > zone_top and close > open and htf_bull and allow_long and in_session and strategy.position_size == 0
 
 if short_signal
     sl = zone_top + atr * sl_buf_mult

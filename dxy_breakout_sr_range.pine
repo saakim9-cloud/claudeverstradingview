@@ -1,0 +1,125 @@
+//@version=6
+indicator("DXY Breakout S/R & Range", shorttitle="DXY BRK", overlay=true, max_lines_count=200, max_labels_count=200, max_boxes_count=50)
+
+// ───────── Inputs ─────────
+grpSR   = "Supports / Résistances"
+pivLen  = input.int(10, "Force pivot (barres G/D)", minval=2, group=grpSR)
+maxLvls = input.int(5, "Niveaux max affichés", minval=1, maxval=20, group=grpSR)
+
+grpRg   = "Range"
+rgLen   = input.int(20, "Barres du range", minval=5, group=grpRg)
+rgAtr   = input.float(2.5, "Largeur max range (x ATR)", minval=0.5, step=0.1, group=grpRg)
+
+grpF    = "Filtres de cassure"
+useClose = input.bool(true, "Validation en clôture", group=grpF)
+bufAtr   = input.float(0.1, "Buffer (x ATR)", minval=0, step=0.05, group=grpF)
+useVol   = input.bool(false, "Filtre volume (si dispo)", group=grpF)
+volMult  = input.float(1.3, "Volume > moyenne x", step=0.1, group=grpF)
+
+grpC    = "Couleurs"
+cRes = input.color(color.new(color.red, 0), "Résistance", group=grpC)
+cSup = input.color(color.new(color.green, 0), "Support", group=grpC)
+cRg  = input.color(color.new(color.blue, 85), "Range", group=grpC)
+
+// ───────── Calculs de base ─────────
+atr     = ta.atr(14)
+buf     = atr * bufAtr
+volAvg  = ta.sma(volume, 20)
+hasVol  = not na(volume) and volume > 0
+volOk   = not useVol or not hasVol or volume > volAvg * volMult
+pxUp    = useClose ? close : high
+pxDn    = useClose ? close : low
+
+// ───────── S/R par pivots ─────────
+var array<float> resLv = array.new<float>()
+var array<float> supLv = array.new<float>()
+var array<line>  resLn = array.new<line>()
+var array<line>  supLn = array.new<line>()
+
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low, pivLen, pivLen)
+
+if not na(ph)
+    array.unshift(resLv, ph)
+    array.unshift(resLn, line.new(bar_index - pivLen, ph, bar_index, ph, color=cRes, width=2, extend=extend.right))
+    if array.size(resLv) > maxLvls
+        array.pop(resLv)
+        line.delete(array.pop(resLn))
+if not na(pl)
+    array.unshift(supLv, pl)
+    array.unshift(supLn, line.new(bar_index - pivLen, pl, bar_index, pl, color=cSup, width=2, extend=extend.right))
+    if array.size(supLv) > maxLvls
+        array.pop(supLv)
+        line.delete(array.pop(supLn))
+
+// Cassures S/R (un niveau cassé est retiré)
+bool brkRes = false
+bool brkSup = false
+float brkResLvl = na
+float brkSupLvl = na
+
+if array.size(resLv) > 0
+    for i = array.size(resLv) - 1 to 0
+        lv = array.get(resLv, i)
+        if pxUp > lv + buf and pxUp[1] <= lv + buf and volOk
+            brkRes := true
+            brkResLvl := lv
+            ln = array.get(resLn, i)
+            line.set_extend(ln, extend.none)
+            line.set_x2(ln, bar_index)
+            line.set_style(ln, line.style_dashed)
+            array.remove(resLv, i)
+            array.remove(resLn, i)
+if array.size(supLv) > 0
+    for i = array.size(supLv) - 1 to 0
+        lv = array.get(supLv, i)
+        if pxDn < lv - buf and pxDn[1] >= lv - buf and volOk
+            brkSup := true
+            brkSupLvl := lv
+            ln = array.get(supLn, i)
+            line.set_extend(ln, extend.none)
+            line.set_x2(ln, bar_index)
+            line.set_style(ln, line.style_dashed)
+            array.remove(supLv, i)
+            array.remove(supLn, i)
+
+// ───────── Range (consolidation) ─────────
+rgHi = ta.highest(high, rgLen)[1]
+rgLo = ta.lowest(low, rgLen)[1]
+inRange = (rgHi - rgLo) <= atr[1] * rgAtr
+
+var box rgBox = na
+if inRange and not inRange[1]
+    rgBox := box.new(bar_index - rgLen, rgHi, bar_index, rgLo, border_color=color.new(color.blue, 40), bgcolor=cRg, text="RANGE", text_color=color.blue, text_size=size.small)
+else if inRange and not na(rgBox)
+    box.set_right(rgBox, bar_index)
+    box.set_top(rgBox, rgHi)
+    box.set_bottom(rgBox, rgLo)
+
+brkRgUp = inRange and pxUp > rgHi + buf and volOk
+brkRgDn = inRange and pxDn < rgLo - buf and volOk
+
+// ───────── Signaux ─────────
+plotshape(brkRes and not brkRgUp, "Cassure résistance", shape.triangleup,   location.belowbar, cSup, size=size.small, text="BRK R")
+plotshape(brkSup and not brkRgDn, "Cassure support",    shape.triangledown, location.abovebar, cRes, size=size.small, text="BRK S")
+plotshape(brkRgUp, "Sortie range haute", shape.labelup,   location.belowbar, color.new(color.teal, 0),   textcolor=color.white, text="RANGE ▲")
+plotshape(brkRgDn, "Sortie range basse", shape.labeldown, location.abovebar, color.new(color.maroon, 0), textcolor=color.white, text="RANGE ▼")
+
+barcolor(brkRes or brkRgUp ? color.lime : brkSup or brkRgDn ? color.fuchsia : na)
+
+// Tableau d'état
+var table t = table.new(position.top_right, 2, 3, bgcolor=color.new(color.black, 20), border_width=1)
+if barstate.islast
+    table.cell(t, 0, 0, "DXY", text_color=color.white)
+    table.cell(t, 1, 0, inRange ? "RANGE" : "TENDANCE", text_color=inRange ? color.aqua : color.orange)
+    table.cell(t, 0, 1, "USD fort →", text_color=color.white)
+    table.cell(t, 1, 1, "XAU/EUR ▼", text_color=color.red)
+    table.cell(t, 0, 2, "USD faible →", text_color=color.white)
+    table.cell(t, 1, 2, "XAU/EUR ▲", text_color=color.green)
+
+// ───────── Alertes ─────────
+alertcondition(brkRes, "DXY cassure résistance", "DXY casse une résistance → USD haussier (pression baissière Or/EUR)")
+alertcondition(brkSup, "DXY cassure support",    "DXY casse un support → USD baissier (soutien Or/EUR)")
+alertcondition(brkRgUp, "DXY sortie range haute", "DXY sort du range par le haut")
+alertcondition(brkRgDn, "DXY sortie range basse", "DXY sort du range par le bas")
+alertcondition(brkRes or brkSup or brkRgUp or brkRgDn, "DXY toute cassure", "DXY : cassure détectée")

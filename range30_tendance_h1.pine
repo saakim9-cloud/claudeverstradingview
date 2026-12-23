@@ -1,0 +1,140 @@
+//@version=6
+// Range 30 min de 14h30 + tendance H1 [Akim]
+// 1. Range = HIGH / LOW de 14h30 à 15h00 (heure de Paris).
+// 2. La PREMIÈRE bougie M5 qui clôture hors du range donne le sens du jour.
+// 3. On entre seulement si ce sens est celui de la tendance H1 (EMA 50). Sinon, pas de trade ce jour-là.
+// 4. SL de l'autre côté du range. Pas de TP : sortie à 21h45.
+// DÉMO UNIQUEMENT : facteur de profil d'environ 1,07 de 2020 à 2026, avec 2020 et 2021 perdantes.
+// À utiliser sur un graphique M5. Quantité 21 = 21 onces = 0,21 lot MT5 (XAUUSD), à changer
+// dans l'onglet « Propriétés » pour un autre symbole.
+strategy("Range 30 min 14h30 + Tendance H1 [Akim]", "Range30 H1 [Akim]", overlay = true, max_labels_count = 500, max_lines_count = 500,
+     process_orders_on_close = true, pyramiding = 0, initial_capital = 100000,
+     default_qty_type = strategy.fixed, default_qty_value = 21, margin_long = 1, margin_short = 1,
+     commission_type = strategy.commission.percent, commission_value = 0.005, slippage = 2)
+
+// ─── 1. PARAMÈTRES ───────────────────────────────────────────────────────────
+G1 = "Range"
+i_tz   = input.string("Europe/Paris", "Fuseau horaire", options = ["America/New_York", "Europe/Paris", "Europe/London", "UTC"], group = G1)
+i_hour = input.int(14, "Heure de début", minval = 0, maxval = 23, group = G1)
+i_min  = input.int(30, "Minute de début", options = [0, 15, 30, 45], group = G1)
+i_len  = input.int(30, "Durée du range (minutes)", options = [15, 30, 60], group = G1)
+
+G2 = "Entrée"
+i_buy   = input.bool(true, "Activer BUY", group = G2)
+i_sell  = input.bool(true, "Activer SELL", group = G2)
+i_trend = input.bool(true, "Filtre tendance H1", group = G2)
+i_ema   = input.int(50, "EMA H1", minval = 2, group = G2)
+i_wait  = input.float(4, "Attendre la cassure pendant (heures)", minval = 0.5, step = 0.5, group = G2)
+
+G3 = "Sortie"
+i_outH = input.int(21, "Heure de fermeture", minval = 0, maxval = 23, group = G3)
+i_outM = input.int(45, "Minute de fermeture", minval = 0, maxval = 55, step = 5, group = G3)
+
+G4 = "Affichage"
+i_show  = input.bool(true, "Afficher les signaux", group = G4)
+i_colHi = input.color(color.teal, "Couleur HIGH", group = G4)
+i_colLo = input.color(color.maroon, "Couleur LOW", group = G4)
+i_colMa = input.color(color.orange, "Couleur EMA H1", group = G4)
+
+// ─── 2. TENDANCE H1 ──────────────────────────────────────────────────────────
+// [1] + lookahead_on = dernière bougie H1 déjà clôturée : la valeur ne change jamais après coup.
+[h1Close, h1Ema] = request.security(syminfo.tickerid, "60", [close[1], ta.ema(close, i_ema)[1]], lookahead = barmerge.lookahead_on)
+int trend = h1Close > h1Ema ? 1 : h1Close < h1Ema ? -1 : 0
+
+// ─── 3. RANGE ────────────────────────────────────────────────────────────────
+bool tfOk     = chart.is_standard and timeframe.isminutes and timeframe.multiplier == 5
+int  lenMs    = i_len * 60000
+int  refStart = timestamp(i_tz, year(time, i_tz), month(time, i_tz), dayofmonth(time, i_tz), i_hour, i_min)
+bool inRef    = tfOk and time >= refStart and time < refStart + lenMs
+
+var int   curRef = na    // début du range en cours
+var int   exitAt = na    // heure de sortie du jour
+var float hi     = na
+var float lo     = na
+var bool  locked = false // range terminé
+var bool  done   = false // première cassure déjà vue
+var int   dayDir = 0     // trade du jour : 1 = BUY, -1 = SELL, 0 = aucun
+
+// Nouveau range = réinitialisation complète
+if inRef and (na(curRef) or curRef != refStart)
+    curRef := refStart
+    exitAt := timestamp(i_tz, year(time, i_tz), month(time, i_tz), dayofmonth(time, i_tz), i_outH, i_outM)
+    hi     := na
+    lo     := na
+    locked := false
+    done   := false
+    dayDir := 0
+
+if inRef and barstate.isconfirmed
+    hi := na(hi) ? high : math.max(hi, high)
+    lo := na(lo) ? low : math.min(lo, low)
+
+if not locked and not na(hi) and barstate.isconfirmed and time_close >= curRef + lenMs
+    locked := true
+
+// ─── 4. SIGNAL ───────────────────────────────────────────────────────────────
+// Bougies clôturées uniquement. Une cassure contre la tendance annule la journée.
+int  deadline = curRef + lenMs + int(i_wait * 3600000)
+bool waiting  = tfOk and locked and not inRef and not done and time < deadline and time_close < exitAt
+int  sig      = 0
+if waiting and barstate.isconfirmed
+    int side = close > hi ? 1 : close < lo ? -1 : 0
+    if side != 0
+        done := true
+        if (side == 1 ? i_buy : i_sell) and (not i_trend or side == trend)
+            sig    := side
+            dayDir := side
+
+// ─── 5. ORDRES ───────────────────────────────────────────────────────────────
+float slPx = sig == 1 ? lo : hi
+
+// process_orders_on_close = true : entrée et sortie exécutées à la clôture de la bougie
+if strategy.position_size != 0 and time_close >= exitAt
+    strategy.close_all(comment = "Fin de séance")
+if sig != 0 and strategy.position_size == 0
+    string id = sig == 1 ? "BUY" : "SELL"
+    strategy.entry(id, sig == 1 ? strategy.long : strategy.short)
+    strategy.exit("SL " + id, id, stop = slPx)
+
+// ─── 6. AFFICHAGE ET ALERTE ──────────────────────────────────────────────────
+bool visible = locked and time < exitAt
+plot(visible ? hi : na, "HIGH du range", i_colHi, 2, plot.style_linebr)
+plot(visible ? lo : na, "LOW du range", i_colLo, 2, plot.style_linebr)
+plot(tfOk ? h1Ema : na, "EMA H1", i_colMa)
+plot(sig, "Signal (1 = BUY, -1 = SELL)", display = display.data_window)
+bgcolor(inRef ? color.new(color.blue, 85) : na, title = "Range")
+
+f_level(float px, string name, color col) =>
+    line.new(time, px, exitAt, px, xloc = xloc.bar_time, color = col, style = line.style_dashed)
+    label.new(exitAt, px, name + " " + str.tostring(px, format.mintick), xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.white, 100), textcolor = col, size = size.small)
+
+if sig != 0
+    string txt  = sig == 1 ? "BUY" : "SELL"
+    string fin  = str.format_time(exitAt, "HH:mm", i_tz)
+    if i_show
+        label.new(bar_index, close, txt + "\n" + str.format_time(time_close, "dd/MM HH:mm", i_tz), yloc = sig == 1 ? yloc.belowbar : yloc.abovebar, style = sig == 1 ? label.style_arrowup : label.style_arrowdown, color = sig == 1 ? color.green : color.red, textcolor = sig == 1 ? color.green : color.red)
+        f_level(close, "ENTRÉE", color.gray)
+        f_level(slPx, "SL", color.red)
+    // Alerte TradingView : créer l'alerte avec la condition « Appels de fonction alert() »
+    alert(txt + " " + syminfo.ticker + " | Entrée " + str.tostring(close, format.mintick) + " | SL " + str.tostring(slPx, format.mintick) + " | Sortie à " + fin, alert.freq_once_per_bar_close)
+
+var table tb = table.new(position.top_right, 2, 5, bgcolor = color.new(color.black, 15), border_color = color.gray, border_width = 1)
+f_row(int r, string name, string val, color col) =>
+    table.cell(tb, 0, r, name, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, r, val, text_color = col, text_size = size.small, text_halign = text.align_left)
+
+if barstate.islast or barstate.islastconfirmedhistory
+    bool   closed = strategy.position_size == 0 and sig == 0
+    string status = switch
+        not tfOk         => "PASSER EN M5"
+        not locked       => "ATTENTE DU RANGE"
+        dayDir == 1      => closed ? "BUY TERMINÉ" : "BUY EN COURS"
+        dayDir == -1     => closed ? "SELL TERMINÉ" : "SELL EN COURS"
+        done             => "CASSURE CONTRE LA TENDANCE : PAS DE TRADE"
+        time >= deadline => "PAS DE CASSURE AUJOURD'HUI"
+        => "ATTENTE DE CASSURE"
+    f_row(0, "HIGH", locked ? str.tostring(hi, format.mintick) : "-", color.white)
+    f_row(1, "LOW", locked ? str.tostring(lo, format.mintick) : "-", color.white)
+    f_row(2, "Tendance H1", trend == 1 ? "HAUSSE" : trend == -1 ? "BAISSE" : "NEUTRE", trend == 1 ? color.lime : trend == -1 ? color.red : color.white)
+    f_row(3, "Statut", status, dayDir == 1 ? color.lime : dayDir == -1 ? color.red : color.white)
+    f_row(4, "SL", dayDir == 0 or closed ? "-" : str.tostring(dayDir == 1 ? lo : hi, format.mintick), color.white)

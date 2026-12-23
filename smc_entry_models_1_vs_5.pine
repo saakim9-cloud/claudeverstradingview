@@ -8,9 +8,15 @@ model   = input.int(1, "Modèle", options=[1, 5])
 rr      = input.float(2.0, "Objectif (R)", minval=0.5)
 useKZ   = input.bool(true, "Killzones Londres / New York uniquement")
 maxWait = input.int(20, "Validité sweep et ordre (bougies)", minval=1)
+useH4   = input.bool(true, "Filtre de tendance H4 (EMA 50)")
 
 inKZ = not na(time(timeframe.period, "0200-0500,0700-1000", "America/New_York"))
 atr  = ta.atr(14)
+
+// Tendance H4 : dernière bougie H4 clôturée par rapport à son EMA 50 (sans repaint)
+h4Diff = request.security(syminfo.tickerid, "240", (close - ta.ema(close, 50))[1], lookahead=barmerge.lookahead_on)
+longOk  = not useH4 or h4Diff > 0
+shortOk = not useH4 or h4Diff < 0
 
 // d = 1 achat, d = -1 vente (prix inversés, même logique). Renvoie [entrée, stop] ou na.
 setup(int d) =>
@@ -108,16 +114,16 @@ if not flat or bar_index - orderBar > maxWait
     strategy.cancel("S")
 
 if flat and (inKZ or not useKZ)
-    if not na(le)
+    if not na(le) and longOk
         strategy.cancel("S")
         strategy.entry("L", strategy.long, qty=riskCash / (le - ls), limit=le)
         strategy.exit("XL", "L", stop=ls, limit=le + rr * (le - ls))
         orderBar := bar_index
-    else if not na(se)
+    else if not na(se) and shortOk
         strategy.cancel("L")
         strategy.entry("S", strategy.short, qty=riskCash / (ss - se), limit=se)
         strategy.exit("XS", "S", stop=ss, limit=se - rr * (ss - se))
         orderBar := bar_index
 
-plotshape(not na(le), "Signal achat", shape.triangleup, location.belowbar, color.teal, size=size.tiny)
-plotshape(not na(se), "Signal vente", shape.triangledown, location.abovebar, color.red, size=size.tiny)
+plotshape(not na(le) and longOk, "Signal achat", shape.triangleup, location.belowbar, color.teal, size=size.tiny)
+plotshape(not na(se) and shortOk, "Signal vente", shape.triangledown, location.abovebar, color.red, size=size.tiny)

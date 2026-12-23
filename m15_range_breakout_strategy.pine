@@ -30,7 +30,7 @@ i_width = input.int(2, "Épaisseur des lignes", minval = 1, maxval = 5, group = 
 G4 = "Backtest"
 i_run    = input.string("Stratégie (backtest)", "Mode", options = ["Stratégie (backtest)", "Indicateur (signaux seuls)"], group = G4)
 i_slMode = input.string("Distance fixe", "Stop Loss", options = ["Côté opposé du range", "Extrême de la bougie de signal", "Distance fixe"], group = G4)
-i_slDist = input.float(100, "SL : distance fixe (en points)", minval = 0.1, group = G4)
+i_slDist = input.float(160, "SL : distance fixe (en points)", minval = 0.1, group = G4)
 i_tpMode = input.string("Distance fixe", "Take Profit", options = ["Ratio Risk/Reward", "Distance fixe"], group = G4)
 i_rr     = input.float(2, "TP : ratio Risk/Reward", minval = 0.1, step = 0.1, group = G4)
 i_tpDist = input.float(52, "TP : distance fixe (en points)", minval = 0.1, group = G4)

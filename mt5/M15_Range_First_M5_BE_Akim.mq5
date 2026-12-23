@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//| M15 Range Breakout + First M5 Candle [Akim] - SL AU BREAK-EVEN   |
+//| M15 Range Breakout + First M5 Candle [Akim] - SL + BREAK-EVEN    |
 //| Expert Advisor MetaTrader 5, memes regles que la version Pine.   |
 //|                                                                  |
 //| 1. Range = HIGH / LOW de la bougie M15 de 14h30 a Paris.         |
@@ -7,9 +7,8 @@
 //|    SELL : 1re bougie M5 cloturee ENTIEREMENT en dessous.         |
 //|    La couleur de la bougie n'a aucune importance.                |
 //| 3. Un seul signal par range, une seule position a la fois.       |
-//| 4. TP 31 points, pas de SL a l'ouverture.                        |
+//| 4. TP 31 points et SL 99 points, poses des l'ouverture.          |
 //| 5. A +25 points de gain, le SL se place au prix d'entree.        |
-//| ATTENTION : avant ce moment, la perte est sans limite.           |
 //+------------------------------------------------------------------+
 #property copyright "Akim"
 #property version   "1.00"
@@ -74,7 +73,7 @@ input bool         InpAlert      = true;      // Alerte a l'ecran
 input bool         InpPush       = false;     // Notification sur le telephone
 
 input group "Stop Loss et Take Profit"
-input ENUM_AK_SL   InpSlMode     = AK_SL_NONE; // Stop Loss de depart
+input ENUM_AK_SL   InpSlMode     = AK_SL_POINTS; // Stop Loss de depart
 input double       InpSlPct      = 0.5;       // SL : % du prix
 input double       InpSlPoints   = 99;        // SL : distance fixe en points
 input ENUM_AK_TP   InpTpMode     = AK_TP_POINTS; // Take Profit

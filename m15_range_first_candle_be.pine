@@ -1,11 +1,10 @@
 //@version=6
-// M15 Range Breakout + First M5 Candle [Akim] - SL AU BREAK-EVEN
+// M15 Range Breakout + First M5 Candle [Akim] - SL + BREAK-EVEN
 // Entrée sur la PREMIÈRE bougie M5 clôturée entièrement hors du range M15,
 // quelle que soit sa couleur. Tout le reste est identique à la version A
 // (M15 Range Breakout + M5 Directional Candle Entry [Akim]).
-// Pas de SL à l'ouverture : le SL se place au prix d'entrée quand le trade gagne assez.
-// ATTENTION : avant ce moment, la perte est sans limite. Pour avoir aussi un SL de départ,
-// mettre « Stop Loss de départ » sur « Distance fixe ».
+// SL posé dès l'ouverture, puis placé au prix d'entrée quand le trade gagne assez.
+// ATTENTION : avec « Stop Loss de départ » sur « Aucun », la perte est sans limite.
 // À utiliser sur un graphique M5. Commission, slippage, capital et taille de
 // position se règlent dans l'onglet « Propriétés » (Pine interdit d'en faire des inputs).
 strategy("M15 Range Breakout + First M5 Candle [Akim] - Break-even", "M15 First M5 BE [Akim]", overlay = true, max_labels_count = 500, max_lines_count = 500,
@@ -34,7 +33,7 @@ i_width = input.int(2, "Épaisseur des lignes", minval = 1, maxval = 5, group = 
 
 G4 = "Backtest"
 i_run    = input.string("Stratégie (backtest)", "Mode", options = ["Stratégie (backtest)", "Indicateur (signaux seuls)"], group = G4)
-i_slMode = input.string("Aucun", "Stop Loss de départ", options = ["Aucun", "Côté opposé du range", "Extrême de la bougie de signal", "Distance fixe"], group = G4)
+i_slMode = input.string("Distance fixe", "Stop Loss de départ", options = ["Aucun", "Côté opposé du range", "Extrême de la bougie de signal", "Distance fixe"], group = G4)
 i_slDist = input.float(99, "SL : distance fixe (en points)", minval = 0.1, group = G4)
 i_tpMode = input.string("Distance fixe", "Take Profit", options = ["Ratio Risk/Reward", "Distance fixe"], group = G4)
 i_rr     = input.float(2, "TP : ratio Risk/Reward", minval = 0.1, step = 0.1, group = G4)

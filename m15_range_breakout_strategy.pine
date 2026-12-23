@@ -3,7 +3,7 @@
 // À utiliser sur un graphique M5. Commission, slippage, capital et taille de
 // position se règlent dans l'onglet « Propriétés » (Pine interdit d'en faire des inputs).
 // Le moteur (sections 2 et 3) est identique à celui de la version indicator().
-strategy("M15 Range Breakout + M5 Directional Candle Entry [Akim] - Strategy", "M15 Range + M5 Strat [Akim]", overlay = true, max_labels_count = 500,
+strategy("M15 Range Breakout + M5 Directional Candle Entry [Akim] - Strategy", "M15 Range + M5 Strat [Akim]", overlay = true, max_labels_count = 500, max_lines_count = 500,
      process_orders_on_close = true, pyramiding = 0, initial_capital = 100000,
      default_qty_type = strategy.percent_of_equity, default_qty_value = 100, margin_long = 1, margin_short = 1,
      commission_type = strategy.commission.percent, commission_value = 0.005, slippage = 2)
@@ -30,11 +30,11 @@ i_width = input.int(2, "Épaisseur des lignes", minval = 1, maxval = 5, group = 
 G4 = "Backtest"
 i_run    = input.string("Stratégie (backtest)", "Mode", options = ["Stratégie (backtest)", "Indicateur (signaux seuls)"], group = G4)
 i_slMode = input.string("Distance fixe", "Stop Loss", options = ["Côté opposé du range", "Extrême de la bougie de signal", "Distance fixe"], group = G4)
-i_slDist = input.float(160, "SL : distance fixe (en points)", minval = 0.1, group = G4)
+i_slDist = input.float(208, "SL : distance fixe (en points)", minval = 0.1, group = G4)
 i_tpMode = input.string("Distance fixe", "Take Profit", options = ["Ratio Risk/Reward", "Distance fixe"], group = G4)
 i_rr     = input.float(2, "TP : ratio Risk/Reward", minval = 0.1, step = 0.1, group = G4)
-i_tpDist = input.float(52, "TP : distance fixe (en points)", minval = 0.1, group = G4)
-i_point  = input.float(0.1, "Valeur d'un point (en prix)", minval = 0.00001, group = G4, tooltip = "Or : 0.1 (52 points = 5.2 $) ou 1 (52 points = 52 $) selon ta convention.\nNasdaq (NQ, MNQ) : 1.")
+i_tpDist = input.float(108, "TP : distance fixe (en points)", minval = 0.1, group = G4)
+i_point  = input.float(0.1, "Valeur d'un point (en prix)", minval = 0.00001, group = G4, tooltip = "Or : 0.1 (108 points = 10.8 $) ou 1 (108 points = 108 $) selon ta convention.\nNasdaq (NQ, MNQ) : 1.")
 
 // ─── 2. MOTEUR DE SIGNAL ─────────────────────────────────────────────────────
 const int M15_MS     = 15 * 60 * 1000
@@ -159,15 +159,31 @@ if barstate.islast or barstate.islastconfirmedhistory
     f_row(3, "Statut", status, statusCol)
     f_row(4, "Heure du signal", na(sigTime) ? "-" : f_time(sigTime), color.white)
 
-// ─── 5. ORDRES ───────────────────────────────────────────────────────────────
+// ─── 5. SL / TP, ALERTE ET ORDRES ────────────────────────────────────────────
+float risk = switch i_slMode
+    "Côté opposé du range"           => sig == 1 ? close - lo : hi - close
+    "Extrême de la bougie de signal" => sig == 1 ? close - low : high - close
+    => i_slDist * i_point
+float reward = i_tpMode == "Ratio Risk/Reward" ? risk * i_rr : i_tpDist * i_point
+float slPx   = close - sig * risk
+float tpPx   = close + sig * reward
+
+// Niveau tracé une seule fois, à la clôture de la bougie de signal
+f_level(float px, string name, color col) =>
+    line.new(bar_index, px, bar_index + 24, px, color = col, style = line.style_dashed)
+    label.new(bar_index + 24, px, name + " " + str.tostring(px, format.mintick), style = label.style_label_left, color = color.new(color.white, 100), textcolor = col, size = size.small)
+
+if sig != 0
+    if i_show
+        f_level(close, "ENTRÉE", color.gray)
+        f_level(slPx, "SL", color.red)
+        f_level(tpPx, "TP", color.green)
+    // Alerte TradingView : créer l'alerte avec la condition « Appels de fonction alert() »
+    alert((sig == 1 ? "BUY " : "SELL ") + syminfo.ticker + " | Entrée " + str.tostring(close, format.mintick) + " | SL " + str.tostring(slPx, format.mintick) + " | TP " + str.tostring(tpPx, format.mintick), alert.freq_once_per_bar_close)
+
 // process_orders_on_close = true : l'entrée est exécutée à la clôture de la bougie
 // validée. Une seule entrée par range, et aucune si une position est encore ouverte.
 if sig != 0 and i_run == "Stratégie (backtest)" and strategy.position_size == 0
-    float risk = switch i_slMode
-        "Côté opposé du range"           => sig == 1 ? close - lo : hi - close
-        "Extrême de la bougie de signal" => sig == 1 ? close - low : high - close
-        => i_slDist * i_point
-    float reward = i_tpMode == "Ratio Risk/Reward" ? risk * i_rr : i_tpDist * i_point
     string id = sig == 1 ? "BUY" : "SELL"
     strategy.entry(id, sig == 1 ? strategy.long : strategy.short)
-    strategy.exit("SL/TP " + id, id, stop = close - sig * risk, limit = close + sig * reward)
+    strategy.exit("SL/TP " + id, id, stop = slPx, limit = tpPx)

@@ -1,0 +1,137 @@
+//@version=5
+strategy(
+     title            = "ICT Sweep + Breaker + FVG (XAUUSD)",
+     overlay          = true,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value= 5,
+     commission_type  = strategy.commission.percent,
+     commission_value = 0.07,
+     slippage         = 3
+ )
+
+// Short setup (the long setup is the exact mirror):
+//   1. Sweep   : price takes out an existing high of day, during London or New York
+//   2. BOS     : close below the last swing low, on gold AND on the confirmation asset
+//   3. Breaker : that break inverts the bullish order block (last down candle at the swing low)
+//   4. Entry   : bearish fair value gap overlapping the breaker, limit order at the gap's near edge
+//   Stop at the last swing high, target at a fixed reward / risk.
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+swing_len  = input.int(5,  "Swing Length (bars each side)", minval=1, group="Structure")
+max_bars   = input.int(60, "Max Bars (sweep to FVG, then FVG to fill)", minval=1, group="Structure")
+confirm_id = input.symbol("OANDA:XAGUSD", "Confirmation Asset", group="Structure")
+rr         = input.float(3.0, "Reward / Risk", step=0.5, minval=0.5, group="Risk Management")
+
+// ─── SESSION FILTER (London + New York) ───────────────────────────────────────
+london_session   = time(timeframe.period, "0800-1200", "GMT+0")
+newyork_session  = time(timeframe.period, "1300-1700", "GMT+0")
+in_session       = not na(london_session) or not na(newyork_session)
+
+new_day = timeframe.change("1D")
+[high2, low2, close2] = request.security(confirm_id, timeframe.period, [high, low, close])
+
+// ─── SETUP DETECTION ──────────────────────────────────────────────────────────
+// Written for shorts. Longs pass negated prices, which mirrors every rule.
+find_setup(float o, float h, float l, float c, float l2, float c2) =>
+    var float day_high     = na
+    var int   day_high_bar = na
+    var int   sweep_bar    = na
+    var float swing_high   = na
+    var float swing_low    = na
+    var float swing_low2   = na
+    var float ob_high      = na
+    var float ob_low       = na
+    var float brk_high     = na
+    var float brk_low      = na
+    var bool  bos          = false
+    var bool  bos2         = false
+
+    // Swings, and the order block that sits at each swing low
+    swing_high := nz(ta.pivothigh(h, swing_len, swing_len), swing_high)
+    swing_low2 := nz(ta.pivotlow(l2, swing_len, swing_len), swing_low2)
+    new_low     = ta.pivotlow(l, swing_len, swing_len)
+    if not na(new_low)
+        swing_low := new_low
+        ob_high   := na
+        ob_low    := na
+        for i = swing_len to 2 * swing_len
+            if c[i] < o[i]
+                ob_high := h[i]
+                ob_low  := l[i]
+                break
+
+    // 1. Sweep: the high taken out must have stood for more than swing_len bars
+    if new_day
+        sweep_bar := na
+    if new_day or na(day_high) or h > day_high
+        if not new_day and in_session and bar_index - day_high_bar > swing_len
+            sweep_bar := bar_index
+        day_high     := h
+        day_high_bar := bar_index
+        bos          := false
+        bos2         := false
+
+    // 2 + 3. Break of structure on both assets; the order block becomes a breaker
+    active = not na(sweep_bar) and bar_index - sweep_bar <= max_bars
+    if active and not bos and c < swing_low
+        bos      := true
+        brk_high := ob_high
+        brk_low  := ob_low
+    if active and c2 < swing_low2
+        bos2 := true
+
+    // 4. Fair value gap overlapping the breaker, one signal per sweep
+    gap_top = l[2]
+    fvg     = h < gap_top and h <= brk_high and gap_top >= brk_low
+    signal  = active and in_session and bos and bos2 and fvg and swing_high > gap_top
+    if signal
+        sweep_bar := na
+    [signal, h, swing_high, gap_top, brk_high, brk_low]
+
+[short_signal, short_entry, short_stop, short_gap, short_brk_a, short_brk_b] = find_setup(open, high, low, close, low2, close2)
+[long_signal, long_entry_n, long_stop_n, long_gap_n, long_brk_a_n, long_brk_b_n] = find_setup(-open, -low, -high, -close, -high2, -close2)
+long_entry = -long_entry_n
+long_stop  = -long_stop_n
+
+// ─── STRATEGY ENTRIES & EXITS ─────────────────────────────────────────────────
+var int order_bar = na
+flat = strategy.position_size == 0
+
+if flat and (not in_session or bar_index - order_bar > max_bars)
+    strategy.cancel_all()
+
+if flat and short_signal
+    strategy.cancel_all()
+    strategy.entry("Short", strategy.short, limit=short_entry, comment="SELL")
+    strategy.exit("Exit Short", "Short", stop=short_stop, limit=short_entry - rr * (short_stop - short_entry))
+    order_bar := bar_index
+
+if flat and long_signal
+    strategy.cancel_all()
+    strategy.entry("Long", strategy.long, limit=long_entry, comment="BUY")
+    strategy.exit("Exit Long", "Long", stop=long_stop, limit=long_entry + rr * (long_entry - long_stop))
+    order_bar := bar_index
+
+// ─── SIGNALS ──────────────────────────────────────────────────────────────────
+plotshape(long_signal,  title="BUY Setup",  style=shape.labelup,
+          location=location.belowbar, color=color.new(color.green, 0),
+          textcolor=color.white, text="BUY",  size=size.small)
+
+plotshape(short_signal, title="SELL Setup", style=shape.labeldown,
+          location=location.abovebar, color=color.new(color.red, 0),
+          textcolor=color.white, text="SELL", size=size.small)
+
+// Breaker (orange) and fair value gap (blue) behind each signal
+draw_zone(float a, float b, color col) =>
+    box.new(bar_index - 2, math.max(a, b), bar_index + 10, math.min(a, b),
+         border_color=color.new(col, 40), bgcolor=color.new(col, 80))
+
+if short_signal
+    draw_zone(short_brk_a, short_brk_b, color.orange)
+    draw_zone(short_entry, short_gap,   color.blue)
+if long_signal
+    draw_zone(-long_brk_a_n, -long_brk_b_n, color.orange)
+    draw_zone(long_entry,    -long_gap_n,   color.blue)
+
+// ─── BACKGROUND (active session) ──────────────────────────────────────────────
+bgcolor(in_session ? color.new(color.yellow, 93) : na, title="Trading Session")

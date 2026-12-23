@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//| M15 Range Breakout + First M5 Candle [Akim] - SL + BREAK-EVEN    |
+//| M15 Range Breakout + First M5 Candle [Akim] - SL AU BREAK-EVEN   |
 //| Expert Advisor MetaTrader 5, memes regles que la version Pine.   |
 //|                                                                  |
 //| 1. Range = HIGH / LOW de la bougie M15 de 14h30 a Paris.         |
@@ -7,8 +7,9 @@
 //|    SELL : 1re bougie M5 cloturee ENTIEREMENT en dessous.         |
 //|    La couleur de la bougie n'a aucune importance.                |
 //| 3. Un seul signal par range, une seule position a la fois.       |
-//| 4. TP 31 points et SL 99 points, poses des l'ouverture.          |
-//| 5. A +25 points de gain, le SL passe au prix d'entree.           |
+//| 4. TP 31 points, pas de SL a l'ouverture.                        |
+//| 5. A +25 points de gain, le SL se place au prix d'entree.        |
+//| ATTENTION : avant ce moment, la perte est sans limite.           |
 //+------------------------------------------------------------------+
 #property copyright "Akim"
 #property version   "1.00"
@@ -40,7 +41,8 @@ enum ENUM_AK_SL
    AK_SL_PCT    = 0, // % du prix
    AK_SL_RANGE  = 1, // Cote oppose du range
    AK_SL_CANDLE = 2, // Extreme de la bougie de signal
-   AK_SL_POINTS = 3  // Distance fixe en points
+   AK_SL_POINTS = 3, // Distance fixe en points
+   AK_SL_NONE   = 4  // Aucun (seulement le break-even)
   };
 enum ENUM_AK_TP
   {
@@ -72,19 +74,19 @@ input bool         InpAlert      = true;      // Alerte a l'ecran
 input bool         InpPush       = false;     // Notification sur le telephone
 
 input group "Stop Loss et Take Profit"
-input ENUM_AK_SL   InpSlMode     = AK_SL_POINTS; // Stop Loss
+input ENUM_AK_SL   InpSlMode     = AK_SL_NONE; // Stop Loss de depart
 input double       InpSlPct      = 0.5;       // SL : % du prix
 input double       InpSlPoints   = 99;        // SL : distance fixe en points
 input ENUM_AK_TP   InpTpMode     = AK_TP_POINTS; // Take Profit
 input double       InpTpPct      = 0.5;       // TP : % du prix
 input double       InpTpRR       = 2.0;       // TP : ratio Risk/Reward
 input double       InpTpPoints   = 31;        // TP : distance fixe en points
-input double       InpBePoints   = 25;        // Break-even : gain en points qui ramene le SL a l'entree (0 = non)
+input double       InpBePoints   = 25;        // Break-even : gain en points qui place le SL a l'entree (0 = non)
 input double       InpPoint      = 0.1;       // Valeur d'un point en prix (or : 0.1)
 
 input group "Taille de position"
 input double       InpRiskPct    = 0.5;       // Risque par trade en % du capital
-input double       InpFixedLot   = 0.21;      // Lot fixe (0 = utiliser le risque en %)
+input double       InpFixedLot   = 0.21;      // Lot fixe, obligatoire sans SL de depart (0 = risque en %)
 input bool         InpForceMin   = false;     // Petit capital : prendre le lot minimum quand meme (risque plus eleve)
 input int          InpDeviation  = 50;        // Glissement maximal en points MT5
 input long         InpMagic      = 14300908;  // Numero magique
@@ -335,7 +337,7 @@ void ProcessBar(const MqlRates &b,const bool live)
       reward=b.close*InpTpPct/100.0;
    if(InpTpMode==AK_TP_RR)
       reward=risk*InpTpRR;
-   double sl=RoundPrice(b.close-sig*risk);
+   double sl=(InpSlMode==AK_SL_NONE ? 0 : RoundPrice(b.close-sig*risk)); // 0 = pas de SL de depart
    double tp=RoundPrice(b.close+sig*reward);
 
    if(InpDraw)
@@ -344,7 +346,7 @@ void ProcessBar(const MqlRates &b,const bool live)
       return;
 
    string msg=StringFormat("%s %s | Entree %s | SL %s | TP %s | %s (Paris)",(sig==1 ? "BUY" : "SELL"),_Symbol,
-                           DoubleToString(b.close,_Digits),DoubleToString(sl,_Digits),DoubleToString(tp,_Digits),ParisTime(g.sigUtc));
+                           DoubleToString(b.close,_Digits),(sl>0 ? DoubleToString(sl,_Digits) : "AU BREAK-EVEN"),DoubleToString(tp,_Digits),ParisTime(g.sigUtc));
    Print(msg);
    if(InpAlert)
       Alert(msg);
@@ -436,7 +438,7 @@ void OpenTrade(const int sig,const double sl,const double tp,const long closeSer
    ENUM_ORDER_TYPE type=(sig==1 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
    double price=SymbolInfoDouble(_Symbol,sig==1 ? SYMBOL_ASK : SYMBOL_BID);
    // le prix a deja depasse le SL ou le TP : on ne court pas apres
-   if((sig==1 && (price<=sl || price>=tp)) || (sig==-1 && (price>=sl || price<=tp)))
+   if((sig==1 && (price<=sl || price>=tp)) || (sig==-1 && ((sl>0 && price>=sl) || price<=tp)))
      {
       Print("Pas d'ordre : le prix a deja depasse le SL ou le TP.");
       return;
@@ -470,7 +472,7 @@ void ManageBreakEven()
          continue;
       lastTry=TimeCurrent(); // en cas de refus, nouvel essai a la seconde suivante
       if(trade.PositionModify(ticket,be,PositionGetDouble(POSITION_TP)))
-         Print("SL ramene au prix d'entree : ",DoubleToString(be,_Digits));
+         Print("SL place au prix d'entree : ",DoubleToString(be,_Digits));
       else
          Print("Break-even refuse : ",trade.ResultRetcode()," ",trade.ResultRetcodeDescription());
      }
@@ -512,7 +514,8 @@ void DrawSignal(const MqlRates &b,const int sig,const double sl,const double tp)
    ObjectCreate(0,name,sig==1 ? OBJ_ARROW_BUY : OBJ_ARROW_SELL,0,b.time,sig==1 ? b.low : b.high);
    ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
    Segment(PREFIX+"ENTREE_"+id,t1,t2,b.close,clrGray,STYLE_DASH,1);
-   Segment(PREFIX+"SL_"+id,t1,t2,sl,clrRed,STYLE_DASH,1);
+   if(sl>0)
+      Segment(PREFIX+"SL_"+id,t1,t2,sl,clrRed,STYLE_DASH,1);
    Segment(PREFIX+"TP_"+id,t1,t2,tp,clrGreen,STYLE_DASH,1);
   }
 
@@ -559,6 +562,11 @@ int OnInit()
    if(InpRiskPct<=0 && InpFixedLot<=0)
      {
       Print("Indique un risque en % ou un lot fixe.");
+      return(INIT_PARAMETERS_INCORRECT);
+     }
+   if(InpSlMode==AK_SL_NONE && InpFixedLot<=0)
+     {
+      Print("Sans SL de depart, le risque en % ne peut pas etre calcule : indique un lot fixe.");
       return(INIT_PARAMETERS_INCORRECT);
      }
    g_tester=(MQLInfoInteger(MQL_TESTER)!=0);

@@ -1,9 +1,11 @@
 //@version=6
-// M15 Range Breakout + First M5 Candle [Akim] - SL + BREAK-EVEN
+// M15 Range Breakout + First M5 Candle [Akim] - SL AU BREAK-EVEN
 // Entrée sur la PREMIÈRE bougie M5 clôturée entièrement hors du range M15,
 // quelle que soit sa couleur. Tout le reste est identique à la version A
 // (M15 Range Breakout + M5 Directional Candle Entry [Akim]).
-// SL posé dès l'entrée, puis ramené au prix d'entrée quand le trade gagne assez.
+// Pas de SL à l'ouverture : le SL se place au prix d'entrée quand le trade gagne assez.
+// ATTENTION : avant ce moment, la perte est sans limite. Pour avoir aussi un SL de départ,
+// mettre « Stop Loss de départ » sur « Distance fixe ».
 // À utiliser sur un graphique M5. Commission, slippage, capital et taille de
 // position se règlent dans l'onglet « Propriétés » (Pine interdit d'en faire des inputs).
 strategy("M15 Range Breakout + First M5 Candle [Akim] - Break-even", "M15 First M5 BE [Akim]", overlay = true, max_labels_count = 500, max_lines_count = 500,
@@ -32,12 +34,12 @@ i_width = input.int(2, "Épaisseur des lignes", minval = 1, maxval = 5, group = 
 
 G4 = "Backtest"
 i_run    = input.string("Stratégie (backtest)", "Mode", options = ["Stratégie (backtest)", "Indicateur (signaux seuls)"], group = G4)
-i_slMode = input.string("Distance fixe", "Stop Loss", options = ["Côté opposé du range", "Extrême de la bougie de signal", "Distance fixe"], group = G4)
+i_slMode = input.string("Aucun", "Stop Loss de départ", options = ["Aucun", "Côté opposé du range", "Extrême de la bougie de signal", "Distance fixe"], group = G4)
 i_slDist = input.float(99, "SL : distance fixe (en points)", minval = 0.1, group = G4)
 i_tpMode = input.string("Distance fixe", "Take Profit", options = ["Ratio Risk/Reward", "Distance fixe"], group = G4)
 i_rr     = input.float(2, "TP : ratio Risk/Reward", minval = 0.1, step = 0.1, group = G4)
 i_tpDist = input.float(31, "TP : distance fixe (en points)", minval = 0.1, group = G4)
-i_beDist = input.float(25, "Break-even : gain qui ramène le SL à l'entrée (en points, 0 = désactivé)", minval = 0, group = G4)
+i_beDist = input.float(25, "Break-even : gain qui place le SL à l'entrée (en points, 0 = désactivé)", minval = 0, group = G4)
 i_point  = input.float(0.1, "Valeur d'un point (en prix)", minval = 0.00001, group = G4, tooltip = "Or : 0.1 (31 points = 3.1 $) ou 1 (31 points = 31 $) selon ta convention.\nNasdaq (NQ, MNQ) : 1.")
 
 // ─── 2. MOTEUR DE SIGNAL ─────────────────────────────────────────────────────
@@ -154,7 +156,7 @@ float risk = switch i_slMode
     "Extrême de la bougie de signal" => sig == 1 ? close - low : high - close
     => i_slDist * i_point
 float reward = i_tpMode == "Ratio Risk/Reward" ? risk * i_rr : i_tpDist * i_point
-float slPx   = close - sig * risk
+float slPx   = i_slMode == "Aucun" ? na : close - sig * risk // na = pas de SL de départ
 float tpPx   = close + sig * reward
 
 // Niveau tracé une seule fois, à la clôture de la bougie de signal
@@ -165,10 +167,11 @@ f_level(float px, string name, color col) =>
 if sig != 0
     if i_show
         f_level(close, "ENTRÉE", color.gray)
-        f_level(slPx, "SL", color.red)
+        if not na(slPx)
+            f_level(slPx, "SL", color.red)
         f_level(tpPx, "TP", color.green)
     // Alerte TradingView : créer l'alerte avec la condition « Appels de fonction alert() »
-    alert((sig == 1 ? "BUY " : "SELL ") + syminfo.ticker + " | Entrée " + str.tostring(close, format.mintick) + " | SL " + str.tostring(slPx, format.mintick) + " | TP " + str.tostring(tpPx, format.mintick), alert.freq_once_per_bar_close)
+    alert((sig == 1 ? "BUY " : "SELL ") + syminfo.ticker + " | Entrée " + str.tostring(close, format.mintick) + " | SL " + (na(slPx) ? "AU BREAK-EVEN" : str.tostring(slPx, format.mintick)) + " | TP " + str.tostring(tpPx, format.mintick), alert.freq_once_per_bar_close)
 
 // Break-even : dès qu'une bougie M5 clôturée a atteint le gain demandé, le SL passe au
 // prix d'entrée réel. TradingView le déplace à la clôture M5, MT5 au tick près.
@@ -178,11 +181,11 @@ if strategy.position_size != 0
     bool   isLong = strategy.position_size > 0
     float  entry  = strategy.position_avg_price
     float  gain   = isLong ? high - entry : entry - low
-    bool   toMove = isLong ? curSl < entry : curSl > entry
+    bool   toMove = na(curSl) or (isLong ? curSl < entry : curSl > entry)
     if i_beDist > 0 and gain >= i_beDist * i_point and toMove
         curSl := entry
         strategy.exit(isLong ? "SL/TP BUY" : "SL/TP SELL", isLong ? "BUY" : "SELL", stop = curSl, limit = curTp)
-        alert(syminfo.ticker + " | SL ramené à l'entrée : " + str.tostring(entry, format.mintick), alert.freq_once_per_bar_close)
+        alert(syminfo.ticker + " | SL placé à l'entrée : " + str.tostring(entry, format.mintick), alert.freq_once_per_bar_close)
 
 // process_orders_on_close = true : l'entrée est exécutée à la clôture de la bougie
 // validée. Une seule entrée par range, et aucune si une position est encore ouverte.

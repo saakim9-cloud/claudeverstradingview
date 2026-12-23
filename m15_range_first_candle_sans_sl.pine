@@ -5,11 +5,12 @@
 // (M15 Range Breakout + M5 Directional Candle Entry [Akim]).
 // ATTENTION : aucun Stop Loss. Une position perdante reste ouverte jusqu'au Take Profit,
 // sans limite de perte ni de durée, et bloque les entrées suivantes.
+// Quantité 21 = 21 onces = 0,21 lot MT5 (XAUUSD). À changer sur un autre symbole.
 // À utiliser sur un graphique M5. Commission, slippage, capital et taille de
 // position se règlent dans l'onglet « Propriétés » (Pine interdit d'en faire des inputs).
 strategy("M15 Range Breakout + First M5 Candle [Akim] - Sans SL", "M15 First M5 Sans SL [Akim]", overlay = true, max_labels_count = 500, max_lines_count = 500,
      process_orders_on_close = true, pyramiding = 0, initial_capital = 100000,
-     default_qty_type = strategy.percent_of_equity, default_qty_value = 100, margin_long = 1, margin_short = 1,
+     default_qty_type = strategy.fixed, default_qty_value = 21, margin_long = 1, margin_short = 1,
      commission_type = strategy.commission.percent, commission_value = 0.005, slippage = 2)
 
 // ─── 1. PARAMÈTRES ───────────────────────────────────────────────────────────

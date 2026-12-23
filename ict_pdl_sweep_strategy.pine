@@ -1,0 +1,120 @@
+//@version=6
+// Asia/London ICT model: premium/discount of the previous day -> displacement ->
+// failure swing (retrace without a new extreme) -> second displacement = entry.
+// Target: previous day low (short) or previous day high (long). Use on 5m or 15m.
+strategy("ICT PD Range Failure Swing", overlay = true, initial_capital = 100000,
+     commission_type = strategy.commission.percent, commission_value = 0.005, slippage = 2,
+     margin_long = 2, margin_short = 2)
+
+// ─── INPUTS ──────────────────────────────────────────────────────────────────
+disp_atr = input.float(1.0, "Displacement body (ATR)", step = 0.1, minval = 0.1)
+retrace  = input.float(0.5, "Minimum retrace of the leg", step = 0.1, minval = 0.1, maxval = 1.0)
+min_rr   = input.float(2.0, "Minimum reward/risk", step = 0.5, minval = 0.5)
+risk_pct = input.float(1.0, "Risk per trade (%)", step = 0.25, minval = 0.1)
+use_fvg  = input.bool(false, "Require an unfilled daily FVG toward the target")
+
+// ─── SESSIONS (New York time) ────────────────────────────────────────────────
+NY = "America/New_York"
+in_window = not na(time("", "1800-2100,0000-0100,0200-0500:1234567", NY))
+flat_time = not na(time("", "1630-1700:1234567", NY))
+new_day   = timeframe.change("D")
+
+// ─── DAILY LEVELS (last closed day only, no repaint) ─────────────────────────
+// Upper edge of the latest unfilled bullish daily FVG (mirrored for bearish)
+f_fvg(float h, float l) =>
+    var float top = na
+    var float bot = na
+    if l > h[2]
+        top := l
+        bot := h[2]
+    else if l <= bot
+        top := na
+        bot := na
+    top
+
+f_daily() =>
+    bull = f_fvg(high, low)
+    bear = f_fvg(-low, -high)
+    [high[1], low[1], bull[1], -bear[1]]
+
+[pdh, pdl, bull_fvg, bear_fvg] = request.security(syminfo.tickerid, "D", f_daily(), lookahead = barmerge.lookahead_on)
+pd_eq = math.avg(pdh, pdl)
+atr   = ta.atr(14)
+
+// ─── SETUP (written for shorts; longs call it with negated prices) ───────────
+f_setup(float o, float h, float l, float c, float eq, float target) =>
+    var int   state   = 0     // 0 = wait, 1 = displaced, 2 = retraced
+    var float day_hi  = na
+    var float leg_hi  = na
+    var float leg_lo  = na
+    var float fail_hi = na
+    var bool  hit     = false // target already reached today
+    float prev_l = l[1]
+    bool  signal = false
+
+    if new_day
+        state  := 0
+        day_hi := h
+        hit    := false
+    day_hi := math.max(day_hi, h)
+    hit    := hit or l <= target
+
+    bool disp = c < o and o - c >= disp_atr * atr and c < prev_l
+
+    if state > 0 and h > leg_hi
+        state := 0
+    if state == 0
+        if disp and in_window and o > eq and not hit
+            state  := 1
+            leg_hi := day_hi
+            leg_lo := l
+    else
+        if state == 1
+            if h >= leg_lo + retrace * (leg_hi - leg_lo)
+                state   := 2
+                fail_hi := h
+            else
+                leg_lo := math.min(leg_lo, l)
+        if state == 2
+            fail_hi := math.max(fail_hi, h)
+            if disp and in_window
+                signal := not hit
+                state  := 0
+    float stop = fail_hi + 0.1 * atr
+    bool  rr_ok = (c - target) >= min_rr * (stop - c)
+    [signal and rr_ok, stop]
+
+[short_sig, short_sl]    = f_setup(open, high, low, close, pd_eq, pdl)
+[long_sig, long_sl_neg]  = f_setup(-open, -low, -high, -close, -pd_eq, -pdh)
+long_sl = -long_sl_neg
+
+// ─── ORDERS (one trade per day, flat before the daily close) ─────────────────
+var bool traded = false
+if new_day
+    traded := false
+
+can_trade = not traded and strategy.position_size == 0 and barstate.isconfirmed
+go_short  = can_trade and short_sig and (not use_fvg or bull_fvg < close)
+go_long   = can_trade and long_sig and (not use_fvg or bear_fvg > close)
+
+f_qty(float sl) =>
+    strategy.equity * risk_pct / 100 / (math.abs(close - sl) * syminfo.pointvalue)
+
+if go_short
+    strategy.entry("Short", strategy.short, qty = f_qty(short_sl))
+    strategy.exit("Short exit", "Short", stop = short_sl, limit = pdl)
+    traded := true
+if go_long
+    strategy.entry("Long", strategy.long, qty = f_qty(long_sl))
+    strategy.exit("Long exit", "Long", stop = long_sl, limit = pdh)
+    traded := true
+if flat_time
+    strategy.close_all("End of day")
+
+// ─── PLOTS ───────────────────────────────────────────────────────────────────
+plot(pdh, "PD High", color.new(color.red, 20), style = plot.style_stepline)
+plot(pd_eq, "PD EQ", color.new(color.gray, 30), style = plot.style_stepline)
+plot(pdl, "PD Low", color.new(color.green, 20), style = plot.style_stepline)
+bgcolor(in_window ? color.new(color.blue, 93) : na, title = "Trading window")
+plotshape(go_short, "Short", shape.labeldown, location.abovebar, color.red, text = "SELL", textcolor = color.white)
+plotshape(go_long, "Long", shape.labelup, location.belowbar, color.green, text = "BUY", textcolor = color.white)

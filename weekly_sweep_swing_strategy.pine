@@ -1,0 +1,103 @@
+//@version=5
+strategy(
+     title            = "Weekly Sweep Swing (XAUUSD)",
+     overlay          = true,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value= 5,
+     commission_type  = strategy.commission.percent,
+     commission_value = 0.07,
+     slippage         = 3
+ )
+
+// Use on the 1h or 4h chart. Long setup (the short setup is the exact mirror):
+//   1. Sweep      : price trades below the previous week's low, then closes back above it
+//   2. Divergence : the confirmation asset has NOT broken its own previous week's low
+//   3. Entry      : close above the breaker (last up candle at the last swing high)
+//   Stop at this week's low, target at the previous week's high. One signal per week and direction.
+//
+// Alerts: create an alert on this strategy, condition "Order fills only",
+// and put {{strategy.order.alert_message}} in the message box.
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+swing_len  = input.int(3, "Swing Length (bars each side)", minval=1, group="Structure")
+confirm_id = input.symbol("OANDA:XAGUSD", "Confirmation Asset", group="Structure")
+
+new_week = timeframe.change("1W")
+[high2, low2] = request.security(confirm_id, timeframe.period, [high, low])
+
+// ─── SETUP DETECTION ──────────────────────────────────────────────────────────
+// Written for longs. Shorts pass negated prices, which mirrors every rule.
+find_setup(float o, float h, float l, float c, float l2) =>
+    var float wk_high = na
+    var float wk_low  = na
+    var float wk_low2 = na
+    var float pw_high = na
+    var float pw_low  = na
+    var float pw_low2 = na
+    var float brk_top = na
+    var bool  done    = false
+
+    // This week's and last week's levels
+    if new_week
+        pw_high := wk_high
+        pw_low  := wk_low
+        pw_low2 := wk_low2
+        wk_high := h
+        wk_low  := l
+        wk_low2 := l2
+        done    := false
+    else
+        wk_high := math.max(nz(wk_high, h), h)
+        wk_low  := math.min(nz(wk_low, l), l)
+        wk_low2 := math.min(nz(wk_low2, l2), l2)
+
+    // Bearish order block at each swing high; a close above it makes it a breaker
+    ph = ta.pivothigh(h, swing_len, swing_len)
+    if not na(ph)
+        brk_top := na
+        for i = swing_len to 2 * swing_len
+            if c[i] > o[i]
+                brk_top := h[i]
+                break
+
+    swept      = wk_low < pw_low and c > pw_low
+    divergence = wk_low2 > pw_low2
+    signal     = not done and swept and divergence and c > brk_top and c < pw_high
+    if signal
+        done := true
+    [signal, wk_low, pw_high]
+
+[long_signal, long_stop, prev_week_high] = find_setup(open, high, low, close, low2)
+[short_signal, short_stop_n, prev_week_low_n] = find_setup(-open, -low, -high, -close, -high2)
+short_stop    = -short_stop_n
+prev_week_low = -prev_week_low_n
+
+// ─── STRATEGY ENTRIES & EXITS ─────────────────────────────────────────────────
+order_text(string side, float stop, float target) =>
+    side + " " + syminfo.ticker + " near " + str.tostring(close, format.mintick) +
+         " | stop " + str.tostring(stop, format.mintick) +
+         " | target " + str.tostring(target, format.mintick)
+
+flat = strategy.position_size == 0
+
+if flat and long_signal
+    strategy.entry("Long", strategy.long, comment="BUY", alert_message=order_text("BUY", long_stop, prev_week_high))
+    strategy.exit("Exit Long", "Long", stop=long_stop, limit=prev_week_high,
+         alert_profit=syminfo.ticker + " long: target hit", alert_loss=syminfo.ticker + " long: stop hit")
+
+if flat and short_signal
+    strategy.entry("Short", strategy.short, comment="SELL", alert_message=order_text("SELL", short_stop, prev_week_low))
+    strategy.exit("Exit Short", "Short", stop=short_stop, limit=prev_week_low,
+         alert_profit=syminfo.ticker + " short: target hit", alert_loss=syminfo.ticker + " short: stop hit")
+
+// ─── PLOTS ────────────────────────────────────────────────────────────────────
+plot(prev_week_high, title="Previous Week High", color=color.new(color.red,   20), style=plot.style_stepline)
+plot(prev_week_low,  title="Previous Week Low",  color=color.new(color.green, 20), style=plot.style_stepline)
+
+plotshape(long_signal,  title="BUY Setup",  style=shape.labelup,
+          location=location.belowbar, color=color.new(color.green, 0),
+          textcolor=color.white, text="BUY",  size=size.small)
+
+plotshape(short_signal, title="SELL Setup", style=shape.labeldown,
+          location=location.abovebar, color=color.new(color.red, 0),
+          textcolor=color.white, text="SELL", size=size.small)

@@ -85,7 +85,7 @@ input double       InpPoint      = 0.1;       // Valeur d'un point en prix (or :
 
 input group "Taille de position"
 input double       InpRiskPct    = 0.5;       // Risque par trade en % du capital
-input double       InpFixedLot   = 0.01;      // Lot fixe, obligatoire sans SL (0 = risque en %, avec un SL)
+input double       InpFixedLot   = 0.21;      // Lot fixe, obligatoire sans SL (0 = risque en %, avec un SL)
 input bool         InpForceMin   = false;     // Petit capital : prendre le lot minimum quand meme (risque plus eleve)
 input int          InpDeviation  = 50;        // Glissement maximal en points MT5
 input long         InpMagic      = 14300907;  // Numero magique

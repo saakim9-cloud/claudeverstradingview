@@ -3,7 +3,7 @@
 // Entrée sur la PREMIÈRE bougie M5 clôturée entièrement hors du range M15,
 // quelle que soit sa couleur. Tout le reste est identique à la version A
 // (M15 Range Breakout + M5 Directional Candle Entry [Akim]).
-// SL posé dès l'ouverture, puis placé au prix d'entrée quand le trade gagne assez.
+// SL posé dès l'ouverture, puis déplacé une seule fois au break-even (BE).
 // ATTENTION : avec « Stop Loss de départ » sur « Aucun », la perte est sans limite.
 // À utiliser sur un graphique M5. Commission, slippage, capital et taille de
 // position se règlent dans l'onglet « Propriétés » (Pine interdit d'en faire des inputs).
@@ -38,8 +38,14 @@ i_slDist = input.float(99, "SL : distance fixe (en points)", minval = 0.1, group
 i_tpMode = input.string("Distance fixe", "Take Profit", options = ["Ratio Risk/Reward", "Distance fixe"], group = G4)
 i_rr     = input.float(2, "TP : ratio Risk/Reward", minval = 0.1, step = 0.1, group = G4)
 i_tpDist = input.float(31, "TP : distance fixe (en points)", minval = 0.1, group = G4)
-i_beDist = input.float(25, "Break-even : gain qui place le SL à l'entrée (en points, 0 = désactivé)", minval = 0, group = G4)
-i_point  = input.float(0.1, "Valeur d'un point (en prix)", minval = 0.00001, group = G4, tooltip = "Or : 0.1 (31 points = 3.1 $) ou 1 (31 points = 31 $) selon ta convention.\nNasdaq (NQ, MNQ) : 1.")
+i_point  = input.float(0.1, "Taille d'un pip / point (en prix)", minval = 0.00001, group = G4, tooltip = "Or (XAUUSD) : 0.1, donc 10 pips = 1 $. Vaut pour le SL, le TP et le break-even.\nNasdaq (NQ, MNQ) : 1.")
+
+G5 = "Break-even (BE)"
+i_beOn   = input.bool(true, "Activer le break-even", group = G5)
+i_beTrig = input.float(10.0, "Déclenchement BE (en pips)", minval = 0.1, step = 1, group = G5)
+i_beOff  = input.float(0.0, "Décalage BE (en pips)", step = 0.5, group = G5, tooltip = "0 = prix d'entrée exact. Positif = SL placé en gain. Doit rester plus petit que le déclenchement.")
+if i_beOn and i_beOff >= i_beTrig
+    runtime.error("Le décalage BE doit être plus petit que le déclenchement BE.")
 
 // ─── 2. MOTEUR DE SIGNAL ─────────────────────────────────────────────────────
 const int M15_MS     = 15 * 60 * 1000
@@ -127,7 +133,7 @@ if i_show and sig == 1
 if i_show and sig == -1
     label.new(bar_index, high, "SELL\n" + f_time(time_close), yloc = yloc.abovebar, style = label.style_arrowdown, color = color.red, textcolor = color.red)
 
-var table tb = table.new(position.top_right, 2, 5, bgcolor = color.new(color.black, 15), border_color = color.gray, border_width = 1)
+var table tb = table.new(position.top_right, 2, 6, bgcolor = color.new(color.black, 15), border_color = color.gray, border_width = 1)
 f_row(int r, string name, string val, color col) =>
     table.cell(tb, 0, r, name, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
     table.cell(tb, 1, r, val, text_color = col, text_size = size.small, text_halign = text.align_left)
@@ -158,39 +164,66 @@ float reward = i_tpMode == "Ratio Risk/Reward" ? risk * i_rr : i_tpDist * i_poin
 float slPx   = i_slMode == "Aucun" ? na : close - sig * risk // na = pas de SL de départ
 float tpPx   = close + sig * reward
 
-// Niveau tracé une seule fois, à la clôture de la bougie de signal
-f_level(float px, string name, color col) =>
-    line.new(bar_index, px, bar_index + 24, px, color = col, style = line.style_dashed)
+// Une seule entrée par range, et aucune si une position est encore ouverte
+bool newTrade = sig != 0 and i_run == "Stratégie (backtest)" and strategy.position_size == 0
+
+// Niveau tracé à la clôture de la bougie de signal
+f_line(float px, color col) => line.new(bar_index, px, bar_index + 24, px, color = col, style = line.style_dashed)
+f_label(float px, string name, color col) =>
     label.new(bar_index + 24, px, name + " " + str.tostring(px, format.mintick), style = label.style_label_left, color = color.new(color.white, 100), textcolor = col, size = size.small)
+
+// État du trade en cours, remis à zéro uniquement à l'ouverture d'un nouveau trade
+var bool  be_active = false
+var float curSl     = na
+var float curTp     = na
+var line  slLine    = na
+var label slLabel   = na
+var label inLabel   = na
+
+// Break-even : seules les bougies CLÔTURÉES après l'entrée comptent (aucun repaint).
+// Le nouveau SL est actif dès la clôture de la bougie qui a touché le déclenchement.
+if i_beOn and not be_active and strategy.position_size != 0 and barstate.isconfirmed
+    int   dir   = strategy.position_size > 0 ? 1 : -1
+    float entry = strategy.position_avg_price
+    bool  hit   = dir == 1 ? high >= entry + i_beTrig * i_point : low <= entry - i_beTrig * i_point
+    if hit
+        be_active := true
+        curSl     := entry + dir * i_beOff * i_point
+        strategy.exit(dir == 1 ? "SL/TP BUY" : "SL/TP SELL", dir == 1 ? "BUY" : "SELL", stop = curSl, limit = curTp)
+        if i_show
+            // L'ancienne ligne rouge s'arrête ici, la ligne BE prend le relais
+            line.set_x2(slLine, bar_index)
+            label.delete(slLabel)
+            label.delete(inLabel) // sinon « ENTRÉE » et « BE » se superposent
+            slLine  := f_line(curSl, color.orange)
+            slLabel := f_label(curSl, "SL → BE", color.orange)
+        alert(syminfo.ticker + " | SL déplacé au BE : " + str.tostring(curSl, format.mintick), alert.freq_once_per_bar_close)
 
 if sig != 0
     if i_show
-        f_level(close, "ENTRÉE", color.gray)
-        if not na(slPx)
-            f_level(slPx, "SL", color.red)
-        f_level(tpPx, "TP", color.green)
+        f_line(close, color.gray)
+        f_line(tpPx, color.green)
+        f_label(tpPx, "TP", color.green)
+        label le = f_label(close, "ENTRÉE", color.gray)
+        line  l  = na(slPx) ? na : f_line(slPx, color.red)
+        label lb = na(slPx) ? na : f_label(slPx, "SL", color.red)
+        if newTrade
+            slLine  := l
+            slLabel := lb
+            inLabel := le
     // Alerte TradingView : créer l'alerte avec la condition « Appels de fonction alert() »
-    alert((sig == 1 ? "BUY " : "SELL ") + syminfo.ticker + " | Entrée " + str.tostring(close, format.mintick) + " | SL " + (na(slPx) ? "AU BREAK-EVEN" : str.tostring(slPx, format.mintick)) + " | TP " + str.tostring(tpPx, format.mintick), alert.freq_once_per_bar_close)
+    alert((sig == 1 ? "BUY " : "SELL ") + syminfo.ticker + " | Entrée " + str.tostring(close, format.mintick) + " | SL " + (na(slPx) ? "AUCUN" : str.tostring(slPx, format.mintick)) + " | TP " + str.tostring(tpPx, format.mintick), alert.freq_once_per_bar_close)
 
-// Break-even : dès qu'une bougie M5 clôturée a atteint le gain demandé, le SL passe au
-// prix d'entrée réel. TradingView le déplace à la clôture M5, MT5 au tick près.
-var float curSl = na
-var float curTp = na
-if strategy.position_size != 0
-    bool   isLong = strategy.position_size > 0
-    float  entry  = strategy.position_avg_price
-    float  gain   = isLong ? high - entry : entry - low
-    bool   toMove = na(curSl) or (isLong ? curSl < entry : curSl > entry)
-    if i_beDist > 0 and gain >= i_beDist * i_point and toMove
-        curSl := entry
-        strategy.exit(isLong ? "SL/TP BUY" : "SL/TP SELL", isLong ? "BUY" : "SELL", stop = curSl, limit = curTp)
-        alert(syminfo.ticker + " | SL placé à l'entrée : " + str.tostring(entry, format.mintick), alert.freq_once_per_bar_close)
-
-// process_orders_on_close = true : l'entrée est exécutée à la clôture de la bougie
-// validée. Une seule entrée par range, et aucune si une position est encore ouverte.
-if sig != 0 and i_run == "Stratégie (backtest)" and strategy.position_size == 0
+// process_orders_on_close = true : entrée exécutée à la clôture de la bougie validée
+if newTrade
     string id = sig == 1 ? "BUY" : "SELL"
-    curSl := slPx
-    curTp := tpPx
+    be_active := false
+    curSl     := slPx
+    curTp     := tpPx
     strategy.entry(id, sig == 1 ? strategy.long : strategy.short)
-    strategy.exit("SL/TP " + id, id, stop = slPx, limit = tpPx)
+    strategy.exit("SL/TP " + id, id, stop = curSl, limit = curTp)
+
+if barstate.islast or barstate.islastconfirmedhistory
+    bool inTrade = strategy.position_size != 0
+    string slTxt = not inTrade ? "-" : na(curSl) ? "AUCUN" : str.tostring(curSl, format.mintick) + (be_active ? " (BE)" : "")
+    f_row(5, "SL actif", slTxt, inTrade and be_active ? color.orange : color.white)

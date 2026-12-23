@@ -7,7 +7,7 @@
 //|    SELL : 1re bougie M5 cloturee ENTIEREMENT en dessous.         |
 //|    La couleur de la bougie n'a aucune importance.                |
 //| 3. Un seul signal par range, une seule position a la fois.       |
-//| 4. TP 90 points et SL 120 points depuis la cloture du signal.    |
+//| 4. TP 52 points et SL 120 points depuis la cloture du signal.    |
 //+------------------------------------------------------------------+
 #property copyright "Akim"
 #property version   "1.00"
@@ -77,7 +77,7 @@ input double       InpSlPoints   = 120;       // SL : distance fixe en points
 input ENUM_AK_TP   InpTpMode     = AK_TP_POINTS; // Take Profit
 input double       InpTpPct      = 0.5;       // TP : % du prix
 input double       InpTpRR       = 2.0;       // TP : ratio Risk/Reward
-input double       InpTpPoints   = 90;        // TP : distance fixe en points
+input double       InpTpPoints   = 52;        // TP : distance fixe en points
 input double       InpPoint      = 0.1;       // Valeur d'un point en prix (or : 0.1)
 
 input group "Taille de position"

@@ -1,0 +1,123 @@
+//@version=6
+// Modèle 1 : Sweep + MSS + FVG
+// Modèle 5 : Sweep + MSS + FVG chevauchant un Breaker Block
+// Risque fixe = 1 % du capital initial par trade, donc 1R = 1000 avec 100 000.
+strategy("SMC Entry Models 1 vs 5", overlay=true, initial_capital=100000, commission_type=strategy.commission.percent, commission_value=0.0035, margin_long=1, margin_short=1, max_bars_back=500)
+
+model   = input.int(1, "Modèle", options=[1, 5])
+rr      = input.float(2.0, "Objectif (R)", minval=0.5)
+useKZ   = input.bool(true, "Killzones Londres / New York uniquement")
+maxWait = input.int(20, "Validité sweep et ordre (bougies)", minval=1)
+
+inKZ = not na(time(timeframe.period, "0200-0500,0700-1000", "America/New_York"))
+atr  = ta.atr(14)
+
+// d = 1 achat, d = -1 vente (prix inversés, même logique). Renvoie [entrée, stop] ou na.
+setup(int d) =>
+    float h = d > 0 ? high : -low
+    float l = d > 0 ? low : -high
+    float o = d * open
+    float c = d * close
+    float swingLow  = ta.pivotlow(l, 10, 10)
+    float minorHigh = ta.pivothigh(h, 3, 3)
+    var float liq = na
+    var float mh = na
+    var int mhBar = na
+    var int state = 0
+    var float ext = na
+    var int extBar = na
+    var int refBar = na
+    var float tgt = na
+    var int tgtBar = na
+    var array<float> tops = array.new<float>()
+    var array<float> bots = array.new<float>()
+    float entry = na
+    float stop = na
+
+    // Gestion d'un sweep en cours
+    if state > 0
+        if l < ext
+            ext := l
+            extBar := bar_index
+            tops.clear()
+            bots.clear()
+            if state == 2
+                state := 0
+        if l > h[2] and bar_index - 2 >= extBar
+            tops.push(l)
+            bots.push(h[2])
+        if state == 1
+            if c > tgt
+                state := 2
+                refBar := bar_index
+            else if bar_index - refBar > maxWait
+                state := 0
+        if state == 2
+            // Breaker : dernière bougie dans le sens du trade au sommet cassé
+            float bbTop = na
+            float bbBot = na
+            int k = bar_index - tgtBar
+            for i = 0 to 5
+                if c[k + i] > o[k + i]
+                    bbTop := h[k + i]
+                    bbBot := l[k + i]
+                    break
+            int n = tops.size()
+            if n > 0
+                for j = n - 1 to 0
+                    float t = tops.get(j)
+                    float b = bots.get(j)
+                    bool ok = model == 1 or (not na(bbTop) and math.min(t, bbTop) > math.max(b, bbBot))
+                    float e = model == 1 ? t : math.min(t, bbTop)
+                    if ok and c > e
+                        entry := d * e
+                        stop := d * (ext - 0.1 * atr)
+                        state := 0
+                        break
+            if state == 2 and bar_index - refBar >= 3
+                state := 0
+
+    // Nouveau sweep : mèche sous le swing, clôture au-dessus
+    if l < liq
+        if state == 0 and c > liq and mh > c and bar_index - mhBar <= 200
+            state := 1
+            ext := l
+            extBar := bar_index
+            refBar := bar_index
+            tgt := mh
+            tgtBar := mhBar
+            tops.clear()
+            bots.clear()
+        liq := na
+    if not na(swingLow)
+        liq := l < swingLow ? na : swingLow
+    if not na(minorHigh)
+        mh := minorHigh
+        mhBar := bar_index - 3
+    [entry, stop]
+
+[le, ls] = setup(1)
+[se, ss] = setup(-1)
+
+var int orderBar = na
+flat = strategy.position_size == 0
+riskCash = strategy.initial_capital * 0.01
+
+if not flat or bar_index - orderBar > maxWait
+    strategy.cancel("L")
+    strategy.cancel("S")
+
+if flat and (inKZ or not useKZ)
+    if not na(le)
+        strategy.cancel("S")
+        strategy.entry("L", strategy.long, qty=riskCash / (le - ls), limit=le)
+        strategy.exit("XL", "L", stop=ls, limit=le + rr * (le - ls))
+        orderBar := bar_index
+    else if not na(se)
+        strategy.cancel("L")
+        strategy.entry("S", strategy.short, qty=riskCash / (ss - se), limit=se)
+        strategy.exit("XS", "S", stop=ss, limit=se - rr * (ss - se))
+        orderBar := bar_index
+
+plotshape(not na(le), "Signal achat", shape.triangleup, location.belowbar, color.teal, size=size.tiny)
+plotshape(not na(se), "Signal vente", shape.triangledown, location.abovebar, color.red, size=size.tiny)

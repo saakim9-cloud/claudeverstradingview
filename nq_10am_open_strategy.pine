@@ -1,0 +1,88 @@
+//@version=6
+// 10AM New York open: sweep one side of the line, 5m close back through it,
+// limit at the line, stop beyond the sweep, target previous day's low/high.
+strategy(
+     title             = "10AM Open Sweep (NQ / XAUUSD)",
+     overlay           = true,
+     initial_capital   = 100000,
+     commission_type   = strategy.commission.cash_per_contract,
+     commission_value  = 0.62,
+     slippage          = 2,
+     margin_long       = 0,
+     margin_short      = 0
+ )
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+sweep_atr = input.float(0.5, "Min sweep beyond 10AM line (x ATR 14)", minval=0, step=0.1)
+need_pd   = input.bool(false, "Require previous day high/low swept first")
+risk_pct  = input.float(1.0, "Risk per trade (% of initial capital)", minval=0.1, step=0.1)
+
+if not (timeframe.isminutes and timeframe.multiplier == 5)
+    runtime.error("Use this strategy on a 5-minute chart.")
+
+// ─── TIME (New York, DST handled) ─────────────────────────────────────────────
+ny_min    = hour(time, "America/New_York") * 60 + minute(time, "America/New_York")
+is_open   = ny_min == 600                    // 10:00 bar
+can_enter = ny_min >= 600 and ny_min < 720   // signals and fills until 12:00
+can_hold  = ny_min >= 600 and ny_min < 955   // flat by 16:00
+
+// ─── LEVELS ───────────────────────────────────────────────────────────────────
+// [1] + lookahead_on = last completed day, no repainting
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+atr = ta.atr(14)
+
+var float line10 = na
+var float hi = na
+var float lo = na
+var float day_hi = na
+var float day_lo = na
+var bool  done = true
+var float target = na
+
+new_day = timeframe.change("D")
+day_hi := new_day ? high : math.max(nz(day_hi, high), high)
+day_lo := new_day ? low  : math.min(nz(day_lo, low), low)
+
+if is_open
+    line10 := open
+    hi     := high
+    lo     := low
+    done   := false
+else if can_enter
+    hi := math.max(hi, high)
+    lo := math.min(lo, low)
+
+// ─── SIGNALS (one order per day) ──────────────────────────────────────────────
+ready     = can_enter and not done
+short_sig = ready and close < line10 and hi - line10 >= sweep_atr * atr and pdl < close and (not need_pd or day_hi > pdh)
+long_sig  = ready and close > line10 and line10 - lo >= sweep_atr * atr and pdh > close and (not need_pd or day_lo < pdl)
+
+size(float stop) =>
+    strategy.initial_capital * risk_pct / 100 / (math.abs(line10 - stop) * syminfo.pointvalue)
+
+if short_sig
+    stop = hi + syminfo.mintick
+    target := pdl
+    done   := true
+    strategy.entry("Short", strategy.short, qty=size(stop), limit=line10)
+    strategy.exit("Exit Short", "Short", stop=stop, limit=target)
+else if long_sig
+    stop = lo - syminfo.mintick
+    target := pdh
+    done   := true
+    strategy.entry("Long", strategy.long, qty=size(stop), limit=line10)
+    strategy.exit("Exit Long", "Long", stop=stop, limit=target)
+
+// Drop an unfilled order at noon, or if the target was reached without us
+if strategy.position_size == 0 and (not can_enter or (low <= target and target < line10) or (high >= target and target > line10))
+    strategy.cancel_all()
+
+if not can_hold and strategy.position_size != 0
+    strategy.close_all(comment="EOD")
+
+// ─── PLOTS ────────────────────────────────────────────────────────────────────
+plot(can_hold ? line10 : na, "10AM open", color.orange, 2, plot.style_linebr)
+plot(can_hold ? pdh : na, "Prev day high", color.gray, 1, plot.style_linebr)
+plot(can_hold ? pdl : na, "Prev day low",  color.gray, 1, plot.style_linebr)
+plotshape(short_sig, "Short signal", shape.triangledown, location.abovebar, color.red)
+plotshape(long_sig,  "Long signal",  shape.triangleup,   location.belowbar, color.green)

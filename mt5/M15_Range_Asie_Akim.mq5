@@ -9,7 +9,7 @@
 //| 4. TP 0.5 % et SL 0.5 % du prix, calcules a la cloture du signal.|
 //+------------------------------------------------------------------+
 #property copyright "Akim"
-#property version   "1.00"
+#property version   "1.10"
 #property description "M15 Range Breakout + bougie M5 directionnelle, session Asie"
 
 #include <Trade\Trade.mqh>
@@ -57,10 +57,10 @@ input int          InpHour       = 9;         // Heure d'ouverture
 input int          InpMinute     = 0;         // Minute d'ouverture (0, 15, 30, 45)
 input double       InpHours      = 0;         // Duree de trading apres le range en heures (0 = sans limite)
 
-input group "Heure du broker (important pour le testeur)"
-input bool         InpAutoOffset = true;      // En direct : detecter le decalage tout seul
-input int          InpServerGmt  = 2;         // Decalage GMT du broker en HIVER
-input ENUM_AK_DST  InpServerDst  = AK_DST_US; // Heure d'ete du broker
+input group "Heure du broker"
+input bool         InpAutoOffset = true;      // Detecter le decalage tout seul (direct et testeur)
+input int          InpServerGmt  = 2;         // Si detection desactivee : decalage GMT en HIVER
+input ENUM_AK_DST  InpServerDst  = AK_DST_US; // Si detection desactivee : heure d'ete du broker
 
 input group "Signaux"
 input bool         InpBuy        = true;      // Activer BUY
@@ -82,6 +82,7 @@ input double       InpPoint      = 0.1;       // Valeur d'un point en prix (or :
 input group "Taille de position"
 input double       InpRiskPct    = 0.5;       // Risque par trade en % du capital
 input double       InpFixedLot   = 0;         // Lot fixe (0 = utiliser le risque en %)
+input bool         InpForceMin   = false;     // Petit capital : prendre le lot minimum quand meme (risque plus eleve)
 input int          InpDeviation  = 50;        // Glissement maximal en points MT5
 input long         InpMagic      = 14300905;  // Numero magique
 
@@ -118,6 +119,9 @@ bool     g_tester  = false;
 bool     g_canTrade = false;
 long     g_prevBar  = 0;     // bougie precedente, pour reperer la pause quotidienne
 int      g_badBreak = 0;     // pauses quotidiennes d'affilee a la mauvaise heure
+long     g_breakOff = 0;     // testeur : decalage deduit de la reprise quotidienne de l'or
+long     g_lastSeen = 0;     // testeur : derniere valeur observee, pour confirmation
+bool     g_known    = false; // testeur : decalage deja deduit
 
 //+------------------------------------------------------------------+
 //| Fuseaux horaires                                                 |
@@ -195,6 +199,8 @@ long ServerOffset(const long server)
   {
    if(InpAutoOffset && !g_tester)
       return(g_live);
+   if(InpAutoOffset && g_known)
+      return(g_breakOff);
    long utc=server-InpServerGmt*3600;
    bool dst=(InpServerDst==AK_DST_US && IsDstUS(utc)) || (InpServerDst==AK_DST_EU && IsDstEU(utc));
    return((InpServerGmt+(dst ? 1 : 0))*3600);
@@ -208,11 +214,12 @@ void MeasureOffset()
   }
 
 // L'or reprend chaque jour a 18h00 New York apres une pause d'environ 1 h.
-// Si cette reprise ne tombe pas a 18h00, le decalage du broker est mal regle.
+// Testeur : on en deduit le decalage du broker. En direct : on verifie qu'il est juste.
 void CheckOffset(const long server)
   {
    long gap=server-g_prevBar;
-   bool isBreak=(g_prevBar>0 && gap>=3300 && gap<=7200);
+   // pause quotidienne (environ 1 h), week-end (49 h) ou week-end de Paques (73 h)
+   bool isBreak=(g_prevBar>0 && ((gap>=3300 && gap<=7200) || (gap>=47*3600 && gap<=76*3600)));
    g_prevBar=server;
    if(!isBreak)
       return;
@@ -220,9 +227,29 @@ void CheckOffset(const long server)
    long diff=((utc+ZoneOffset(AK_NEWYORK,utc))%86400)-18*3600;
    if(diff<=-12*3600)
       diff+=86400;
+   if(diff>12*3600)
+      diff-=86400;
+   if(InpAutoOffset && g_tester)
+     {
+      long seen=(long)MathRound((double)(ServerOffset(server)+diff)/1800.0)*1800;
+      // un jour ferie peut decaler une reprise : une nouvelle valeur doit etre vue deux fois
+      // de suite, sauf au changement d'heure (un week-end de mars, octobre ou novembre)
+      MqlDateTime d;
+      TimeToStruct((datetime)(server-7200),d); // -2 h : date du dimanche soir
+      bool dstWeek=(gap>86400 && (d.mon==3 || d.mon==10 || d.mon==11) && MathAbs((double)(seen-g_breakOff))==3600);
+      if(!g_known || seen==g_lastSeen || dstWeek)
+        {
+         if(!g_known)
+            PrintFormat("Decalage du broker detecte dans le testeur : GMT%+.1f",seen/3600.0);
+         g_breakOff=seen;
+         g_known=true;
+        }
+      g_lastSeen=seen;
+      return;
+     }
    g_badBreak=(MathAbs((double)diff)>=1800 ? g_badBreak+1 : 0);
    if(g_badBreak==3)
-      PrintFormat("ATTENTION : le %s, le decalage du broker semble faux de %+.1f h. Corrige les parametres ' Heure du broker '.",
+      PrintFormat("ATTENTION : le %s, le decalage du broker semble faux de %+.1f h. Corrige les parametres Heure du broker.",
                   TimeToString((datetime)server,TIME_DATE),diff/3600.0);
   }
 
@@ -390,10 +417,15 @@ double CalcLots(const ENUM_ORDER_TYPE type,const double price,const double sl)
    if(step>0)
       lots=MathFloor(lots/step+0.0000001)*step;
    lots=NormalizeDouble(MathMin(lots,SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX)),8);
-   if(lots<SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN))
+   double minLot=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   if(lots<minLot)
      {
-      Print("Pas d'ordre : le lot minimum du broker depasse le risque de ",DoubleToString(InpRiskPct,2)," %.");
-      return(0);
+      if(!InpForceMin)
+        {
+         Print("Pas d'ordre : capital trop petit, le lot minimum depasse le risque de ",DoubleToString(InpRiskPct,2)," %.");
+         return(0);
+        }
+      lots=minLot;
      }
    double margin=0;
    if(!OrderCalcMargin(type,_Symbol,lots,price,margin) || margin>AccountInfoDouble(ACCOUNT_MARGIN_FREE))
@@ -531,13 +563,16 @@ int OnInit()
    g_lastBar=0;
    g_prevBar=0;
    g_badBreak=0;
+   g_known=false;
+   g_lastSeen=0;
    MeasureOffset();
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(InpDeviation);
    trade.SetTypeFillingBySymbol(_Symbol);
    long now=(long)TimeCurrent();
-   PrintFormat("Decalage du broker : GMT%+.1f. Verifie que l'heure de Paris affichee est juste : %s",
-               ServerOffset(now)/3600.0,ParisTime(now-ServerOffset(now)));
+   if(!g_tester)
+      PrintFormat("Decalage du broker : GMT%+.1f. Verifie que l'heure de Paris affichee est juste : %s",
+                  ServerOffset(now)/3600.0,ParisTime(now-ServerOffset(now)));
    return(INIT_SUCCEEDED);
   }
 

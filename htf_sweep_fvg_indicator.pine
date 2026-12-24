@@ -1,0 +1,216 @@
+//@version=5
+indicator("Sweep 4h + FVG 15m (XAUUSD)", overlay=true, max_boxes_count=300, max_labels_count=300)
+
+// Higher timeframe gives direction and target, lower timeframe gives the entry.
+// Use on 15m (context 4h) or 1h (context daily).
+//   1. Higher timeframe : a candle sweeps the last swing low and closes back above it. Target = last swing high.
+//   2. Chart timeframe  : a candle sweeps the last swing low and closes back above it. Stop = that wick.
+//   3. Chart timeframe  : close above the last swing high (structure break), leaving a fair value gap (FVG).
+//   4. Chart timeframe  : price returns into the FVG and closes bullish = entry at that close.
+// Shorts are mirrored. A signal below the minimum reward/risk is ignored. One trade at a time.
+//
+// Alerts: create one alert on this indicator, condition "Any alert() function call".
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+min_rr   = input.float(2.0,   "Ratio minimum (gain / risque)", minval=0.5, step=0.5)
+capital  = input.float(10000, "Capital ($)", minval=1)
+risk_pct = input.float(1.0,   "Risque par trade (%)", minval=0.1, step=0.1)
+
+int  SWING_LEN = 3
+bool is_15m = timeframe.in_seconds() == 900
+bool tf_ok  = is_15m or timeframe.in_seconds() == 3600
+
+// ─── STEP 1: HIGHER TIMEFRAME ─────────────────────────────────────────────────
+htf_state() =>
+    float ph = ta.pivothigh(high, SWING_LEN, SWING_LEN)
+    float pl = ta.pivotlow(low, SWING_LEN, SWING_LEN)
+    var float sh = na
+    var float sl = na
+    sh := na(ph) ? sh : ph
+    sl := na(pl) ? sl : pl
+    bool bull = low < sl and close > sl and close[1] > sl and sh > close
+    bool bear = high > sh and close < sh and close[1] < sh and sl < close
+    [bull[1], bear[1], low[1], high[1], sh[1], sl[1], time[1]]
+
+// Everything is offset by one bar: only closed higher timeframe candles are used, so nothing repaints
+[bull, bear, htf_low, htf_high, htf_sh, htf_sl, htf_time] = request.security(syminfo.tickerid, is_15m ? "240" : "D", htf_state(), lookahead=barmerge.lookahead_on)
+bool new_htf = htf_time != htf_time[1]
+
+// ─── STEPS 2 TO 4: CHART TIMEFRAME ────────────────────────────────────────────
+// Written for longs. Shorts pass negated prices, which mirrors every rule.
+// step = what the setup is waiting for (1 to 4)
+find_setup(float o, float h, float l, float c, bool start, float new_inv, float new_tgt) =>
+    var int   step   = 1
+    var float inv    = na      // setup cancelled below this price (higher timeframe wick)
+    var float tgt    = na
+    var float ext    = na      // chart timeframe wick = stop
+    var float top    = na      // FVG
+    var float bot    = na
+    var float last_h = na
+    var float last_l = na
+    var int   bar1   = na
+    var int   bar2   = na
+    var int   bar3   = na
+    var int   gap_bar = na
+    float ph = ta.pivothigh(h, SWING_LEN, SWING_LEN)
+    float pl = -ta.pivothigh(-l, SWING_LEN, SWING_LEN)
+    last_h := na(ph) ? last_h : ph
+    last_l := na(pl) ? last_l : pl
+    bool sweep  = l < last_l and c > last_l
+    bool signal = false
+
+    if start
+        step := 2
+        inv  := new_inv
+        tgt  := new_tgt
+        bar1 := bar_index
+    if step > 1 and (l < inv or h >= tgt)
+        step := 1
+
+    if step == 2 and sweep
+        step := 3
+        ext  := l
+        top  := na
+        bot  := na
+        bar2 := bar_index
+    else if step > 2
+        if l < ext
+            step := sweep ? 3 : 2
+            ext  := l
+            top  := na
+            bot  := na
+            bar2 := bar_index
+        else
+            bool fresh = l > h[2] and (step == 3 or na(top))
+            if fresh
+                top     := l
+                bot     := h[2]
+                gap_bar := bar_index - 2
+            if step == 3 and c > last_h
+                step := 4
+                bar3 := bar_index
+            if step == 4 and bar_index > bar3 and not na(top) and not fresh
+                if c < bot
+                    step := 2
+                else if l <= top and c > o
+                    signal := true
+                    step   := 1
+    [signal, step, ext, tgt, top, bot, bar1, bar2, bar3, gap_bar]
+
+[l_sig, l_step, l_stop, l_tgt, l_top, l_bot, l_b1, l_b2, l_b3, l_gap] = find_setup(open, high, low, close, new_htf and bull, htf_low, htf_sh)
+[s_sig, s_step, s_stop, s_tgt, s_top, s_bot, s_b1, s_b2, s_b3, s_gap] = find_setup(-open, -low, -high, -close, new_htf and bear, -htf_high, -htf_sl)
+
+// ─── TRADE ────────────────────────────────────────────────────────────────────
+color RED    = #dc3c3d
+color GREEN  = #0aac23
+color BLUE   = #257de0
+color ORANGE = #f47230
+
+var bool   in_trade = false
+var int    side   = 0      // 1 = long, -1 = short
+var float  entry  = na
+var float  stop   = na
+var float  target = na
+var string last   = "Aucun"
+var int    trades = 0
+var int    wins   = 0
+var float  sum_r  = 0.0
+var box    risk_box = na
+var box    gain_box = na
+
+side_text() => side > 0 ? "ACHAT" : "VENTE"
+notify(string txt) => alert(syminfo.ticker + " " + side_text() + " : " + txt, alert.freq_once_per_bar_close)
+mark(int bar, string txt) =>
+    label.new(bar, na, txt, yloc=side > 0 ? yloc.belowbar : yloc.abovebar, color=color.new(BLUE, 30), textcolor=color.white, size=size.tiny,
+         style=side > 0 ? label.style_label_up : label.style_label_down)
+
+bool ready = barstate.isconfirmed and tf_ok
+
+// Follow the open trade. If one bar holds both the stop and the target, count the stop.
+if ready and in_trade
+    float o  = side * open
+    float hi = side > 0 ? high : -low
+    float lo = side > 0 ? low : -high
+    bool  lost = lo <= side * stop
+    bool  won  = not lost and hi >= side * target
+    box.set_right(risk_box, bar_index)
+    box.set_right(gain_box, bar_index)
+    if lost or won
+        float exit_px = lost ? math.min(o, side * stop) : math.max(o, side * target)
+        float r = (exit_px - side * entry) / math.abs(entry - stop)
+        string r_text = str.tostring(r, "+0.0;-0.0") + " R"
+        in_trade := false
+        trades += 1
+        wins   += won ? 1 : 0
+        sum_r  += r
+        last   := side_text() + (won ? ", objectif touché, " : ", stop touché, ") + r_text
+        label.new(bar_index, side * exit_px, r_text, color=won ? GREEN : RED, textcolor=color.white, size=size.small,
+             style=(side > 0) == won ? label.style_label_down : label.style_label_up)
+        notify(won ? "objectif touché" : "stop touché")
+
+// Open a new trade
+if ready and not in_trade and (l_sig or s_sig)
+    float new_stop = l_sig ? l_stop : -s_stop
+    float new_tgt  = l_sig ? l_tgt  : -s_tgt
+    float rr = math.abs(new_tgt - close) / math.abs(close - new_stop)
+    side := l_sig ? 1 : -1
+    if rr < min_rr
+        last := side_text() + " ignoré, ratio 1:" + str.tostring(rr, "0.0")
+    else
+        in_trade := true
+        entry  := close
+        stop   := new_stop
+        target := new_tgt
+        box.new(l_sig ? l_gap : s_gap, l_sig ? l_top : -s_bot, bar_index, l_sig ? l_bot : -s_top, border_color=color(na), bgcolor=color.new(ORANGE, 75))
+        risk_box := box.new(bar_index, entry, bar_index + 1, stop,   border_color=color.new(RED, 40),   bgcolor=color.new(RED, 82))
+        gain_box := box.new(bar_index, entry, bar_index + 1, target, border_color=color.new(GREEN, 40), bgcolor=color.new(GREEN, 82))
+        mark(l_sig ? l_b1 : s_b1, "1")
+        mark(l_sig ? l_b2 : s_b2, "2")
+        mark(l_sig ? l_b3 : s_b3, "3")
+        label.new(bar_index, side > 0 ? low : high, side_text(), color=BLUE, textcolor=color.white, size=size.small,
+             style=side > 0 ? label.style_label_up : label.style_label_down)
+        notify("entrée à " + str.tostring(entry, format.mintick) + " | stop " + str.tostring(stop, format.mintick) +
+             " | objectif " + str.tostring(target, format.mintick) + " | ratio 1:" + str.tostring(rr, "0.0"))
+
+// ─── DISPLAY ──────────────────────────────────────────────────────────────────
+plot(trades, "Trades",   display=display.data_window)
+plot(wins,   "Gagnants", display=display.data_window)
+plot(sum_r,  "Total R",  display=display.data_window)
+
+var table panel = table.new(position.bottom_right, 2, 8, bgcolor=color.new(chart.bg_color, 10), border_width=1, border_color=color.new(color.gray, 70))
+row(int i, string name, string value) =>
+    table.cell(panel, 0, i, name,  text_color=color.gray,     text_halign=text.align_left,  text_size=size.small)
+    table.cell(panel, 1, i, value, text_color=chart.fg_color, text_halign=text.align_right, text_size=size.small)
+
+step_text(int step) =>
+    string big   = is_15m ? "4h" : "1j"
+    string small = is_15m ? "15m" : "1h"
+    switch step
+        1 => "1. Attendre la prise " + big
+        2 => "2. Attendre la prise " + small
+        3 => "3. Attendre la cassure"
+        => "4. Attendre le retour au FVG"
+
+// Steps are read on the last closed bar, so the text does not flicker while a candle is forming
+int l_shown = barstate.isconfirmed ? l_step : l_step[1]
+int s_shown = barstate.isconfirmed ? s_step : s_step[1]
+
+if barstate.islast
+    table.clear(panel, 0, 0, 1, 7)
+    if not tf_ok
+        row(0, "Sweep + FVG", "Passe en 15m ou 1h")
+    else
+        if in_trade
+            float risk = math.abs(entry - stop)
+            float oz   = capital * risk_pct / 100 / risk
+            row(0, side_text(), "Trade en cours")
+            row(1, "Entrée",   str.tostring(entry, format.mintick))
+            row(2, "Stop",     str.tostring(stop, format.mintick))
+            row(3, "Objectif", str.tostring(target, format.mintick))
+            row(4, "Ratio",    "1:" + str.tostring(math.abs(target - entry) / risk, "0.0"))
+            row(5, "Taille",   str.tostring(math.floor(oz) / 100, "0.00") + " lot")
+        else
+            row(0, "Achat", step_text(l_shown))
+            row(1, "Vente", step_text(s_shown))
+            row(2, "Dernier signal", last)
+        row(6, "Bilan (hors frais)", str.tostring(wins) + " gagnants sur " + str.tostring(trades) + ", " + str.tostring(sum_r, "+0.0;-0.0") + " R")

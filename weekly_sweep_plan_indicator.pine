@@ -1,0 +1,180 @@
+//@version=5
+indicator("Weekly Sweep Plan (XAUUSD)", overlay=true, max_boxes_count=100, max_labels_count=200)
+
+// Same signal as weekly_sweep_swing_strategy.pine, drawn as a complete trade plan. Use on 1h or 4h.
+//   Signal : sweep of last week's low, silver does not confirm, close above the breaker (shorts mirrored)
+//   Stop   : this week's low       Target : last week's high
+//   Entry  : the price that gives the minimum reward/risk. If the close already offers it, enter at once;
+//            otherwise wait for a pullback until the end of the week. No pullback = no trade.
+//
+// Alerts: create one alert on this indicator, condition "Any alert() function call".
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+min_rr   = input.float(2.0,   "Ratio minimum (gain / risque)", minval=0.5, step=0.5)
+capital  = input.float(10000, "Capital ($)", minval=1)
+risk_pct = input.float(1.0,   "Risque par trade (%)", minval=0.1, step=0.1)
+
+int SWING_LEN = 3
+tf_ok    = timeframe.in_seconds() == 3600 or timeframe.in_seconds() == 14400
+new_week = timeframe.change("1W")
+[high2, low2] = request.security("OANDA:XAGUSD", timeframe.period, [high, low])
+
+// ─── SETUP DETECTION ──────────────────────────────────────────────────────────
+// Written for longs. Shorts pass negated prices, which mirrors every rule.
+find_setup(float o, float h, float l, float c, float l2) =>
+    var float wk_high = na
+    var float wk_low  = na
+    var float wk_low2 = na
+    var float pw_high = na
+    var float pw_low  = na
+    var float pw_low2 = na
+    var float brk_top = na
+    var bool  done    = false
+
+    // This week's and last week's levels
+    if new_week
+        pw_high := wk_high
+        pw_low  := wk_low
+        pw_low2 := wk_low2
+        wk_high := h
+        wk_low  := l
+        wk_low2 := l2
+        done    := false
+    else
+        wk_high := math.max(nz(wk_high, h), h)
+        wk_low  := math.min(nz(wk_low, l), l)
+        wk_low2 := math.min(nz(wk_low2, l2), l2)
+
+    // Bearish order block at each swing high; a close above it makes it a breaker
+    ph = ta.pivothigh(h, SWING_LEN, SWING_LEN)
+    if not na(ph)
+        brk_top := na
+        for i = SWING_LEN to 2 * SWING_LEN
+            if c[i] > o[i]
+                brk_top := h[i]
+                break
+
+    swept      = wk_low < pw_low and c > pw_low
+    divergence = wk_low2 > pw_low2
+    signal     = not done and swept and divergence and c > brk_top and c < pw_high
+    if signal
+        done := true
+    [signal, wk_low, pw_high]
+
+[long_signal, long_stop, prev_week_high] = find_setup(open, high, low, close, low2)
+[short_signal, short_stop_n, prev_week_low_n] = find_setup(-open, -low, -high, -close, -high2)
+prev_week_low = -prev_week_low_n
+
+// ─── TRADE PLAN ───────────────────────────────────────────────────────────────
+color RED   = #dc3c3d
+color GREEN = #0aac23
+color BLUE  = #257de0
+
+var int    state  = 0      // 0 = no plan, 1 = waiting for the entry price, 2 = in the trade
+var int    side   = 0      // 1 = long, -1 = short
+var float  entry  = na
+var float  stop   = na
+var float  target = na
+var string status = "Aucun plan"
+var int    trades = 0
+var int    wins   = 0
+var float  sum_r  = 0.0
+var box    risk_box = na
+var box    gain_box = na
+
+side_text() => side > 0 ? "ACHAT" : "VENTE"
+notify(string txt) => alert(syminfo.ticker + " " + side_text() + " : " + txt, alert.freq_once_per_bar_close)
+
+ready = barstate.isconfirmed and tf_ok
+
+// Follow the open plan. Prices are negated for shorts, so every test reads as a long.
+if ready and state != 0
+    float o  = side * open
+    float hi = side > 0 ? high : -low
+    float lo = side > 0 ? low : -high
+    bool  waiting = state == 1
+    box.set_right(risk_box, bar_index)
+    box.set_right(gain_box, bar_index)
+
+    if waiting
+        if not new_week and o > side * stop and lo <= side * entry
+            state  := 2
+            entry  := side * math.min(o, side * entry)
+            status := "Trade en cours"
+            box.set_bgcolor(risk_box, color.new(RED, 82))
+            box.set_bgcolor(gain_box, color.new(GREEN, 82))
+            notify("entrée touchée à " + str.tostring(entry, format.mintick))
+        else if new_week or o <= side * stop or hi >= side * target
+            state  := 0
+            status := "Annulé, entrée jamais touchée"
+            box.delete(risk_box)
+            box.delete(gain_box)
+            notify("plan annulé, retire ton ordre")
+
+    // If one bar holds both the stop and the target, count the stop.
+    // On the entry bar the target is ignored: it may have been reached before the entry.
+    if state == 2
+        bool lost = lo <= side * stop
+        bool won  = not lost and not waiting and hi >= side * target
+        if lost or won
+            float exit_px = lost ? (waiting ? side * stop : math.min(o, side * stop)) : math.max(o, side * target)
+            float r = (exit_px - side * entry) / math.abs(entry - stop)
+            string r_text = str.tostring(r, "+0.0;-0.0") + " R"
+            state  := 0
+            trades += 1
+            wins   += won ? 1 : 0
+            sum_r  += r
+            status := (won ? "Objectif touché, " : "Stop touché, ") + r_text
+            label.new(bar_index, side * exit_px, r_text, color=won ? GREEN : RED, textcolor=color.white, size=size.small,
+                 style=(side > 0) == won ? label.style_label_down : label.style_label_up)
+            notify(won ? "objectif touché" : "stop touché")
+
+// Open a new plan
+if ready and state != 2 and (long_signal or short_signal)
+    if state == 1
+        box.delete(risk_box)
+        box.delete(gain_box)
+    side   := long_signal ? 1 : -1
+    stop   := long_signal ? long_stop : -short_stop_n
+    target := long_signal ? prev_week_high : prev_week_low
+    float rr_price = (min_rr * stop + target) / (min_rr + 1)
+    bool  at_once  = side * close <= side * rr_price
+    entry  := at_once ? close : rr_price
+    state  := at_once ? 2 : 1
+    status := at_once ? "Trade en cours" : "Attendre le prix d'entrée"
+    int fade = at_once ? 82 : 92
+    risk_box := box.new(bar_index, entry, bar_index + 1, stop,   border_color=color.new(RED, 40),   bgcolor=color.new(RED, fade))
+    gain_box := box.new(bar_index, entry, bar_index + 1, target, border_color=color.new(GREEN, 40), bgcolor=color.new(GREEN, fade))
+    label.new(bar_index, side > 0 ? low : high, side_text(), color=BLUE, textcolor=color.white, size=size.small,
+         style=side > 0 ? label.style_label_up : label.style_label_down)
+    notify((at_once ? "entrée maintenant à " : "attendre ") + str.tostring(entry, format.mintick) +
+         " | stop " + str.tostring(stop, format.mintick) + " | objectif " + str.tostring(target, format.mintick))
+
+// ─── DISPLAY ──────────────────────────────────────────────────────────────────
+plot(prev_week_high, "Plus haut semaine passée", color=color.gray, style=plot.style_stepline)
+plot(prev_week_low,  "Plus bas semaine passée",  color=color.gray, style=plot.style_stepline)
+
+plot(entry,  "Entrée",   display=display.data_window)
+plot(stop,   "Stop",     display=display.data_window)
+plot(target, "Objectif", display=display.data_window)
+plot(trades, "Trades",   display=display.data_window)
+plot(wins,   "Gagnants", display=display.data_window)
+plot(sum_r,  "Total R",  display=display.data_window)
+
+var table panel = table.new(position.top_right, 2, 7, bgcolor=color.new(chart.bg_color, 10), border_width=1, border_color=color.new(color.gray, 70))
+row(int i, string name, string value) =>
+    table.cell(panel, 0, i, name,  text_color=color.gray,     text_halign=text.align_left,  text_size=size.small)
+    table.cell(panel, 1, i, value, text_color=chart.fg_color, text_halign=text.align_right, text_size=size.small)
+
+if barstate.islast
+    if not tf_ok
+        row(0, "Weekly Sweep", "Passe en 1h ou 4h")
+    else
+        float risk = math.abs(entry - stop)
+        row(0, side == 0 ? "Plan" : side_text(), status)
+        row(1, "Entrée",   str.tostring(entry, format.mintick))
+        row(2, "Stop",     str.tostring(stop, format.mintick))
+        row(3, "Objectif", str.tostring(target, format.mintick))
+        row(4, "Ratio",    "1:" + str.tostring(math.abs(target - entry) / risk, "0.0"))
+        row(5, "Taille",   str.tostring(capital * risk_pct / 100 / risk, "0.00") + " onces")
+        row(6, "Bilan (hors frais)", str.tostring(wins) + " gagnants sur " + str.tostring(trades) + ", " + str.tostring(sum_r, "+0.0;-0.0") + " R")

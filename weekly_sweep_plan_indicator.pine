@@ -161,7 +161,7 @@ plot(trades, "Trades",   display=display.data_window)
 plot(wins,   "Gagnants", display=display.data_window)
 plot(sum_r,  "Total R",  display=display.data_window)
 
-var table panel = table.new(position.top_right, 2, 7, bgcolor=color.new(chart.bg_color, 10), border_width=1, border_color=color.new(color.gray, 70))
+var table panel = table.new(position.bottom_right, 2, 7, bgcolor=color.new(chart.bg_color, 10), border_width=1, border_color=color.new(color.gray, 70))
 row(int i, string name, string value) =>
     table.cell(panel, 0, i, name,  text_color=color.gray,     text_halign=text.align_left,  text_size=size.small)
     table.cell(panel, 1, i, value, text_color=chart.fg_color, text_halign=text.align_right, text_size=size.small)

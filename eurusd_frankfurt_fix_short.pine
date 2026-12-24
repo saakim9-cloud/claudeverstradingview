@@ -1,0 +1,31 @@
+//@version=6
+// Vente EURUSD 9h00 -> 13h00 (heure de Londres), mardi a vendredi, SL 40 pips, sans TP.
+// A utiliser en 15 minutes. Frais : 7 $ par lot aller-retour, slippage 1 tick par execution.
+strategy("EURUSD vente 9h-13h Londres", overlay = true, initial_capital = 100000,
+     default_qty_type = strategy.fixed, default_qty_value = 100000,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.000035,
+     slippage = 1)
+
+string TZ      = "Europe/London"
+int    hIn     = input.int(9,  "Heure d'entree (Londres)",  minval = 0, maxval = 23)
+int    hOut    = input.int(13, "Heure de sortie (Londres)", minval = 1, maxval = 23)
+float  slPips  = input.float(40, "Stop loss (pips)", minval = 1)
+bool   monday  = input.bool(false, "Trader aussi le lundi")
+
+if timeframe.in_seconds() > 3600
+    runtime.error("Utiliser une unite de temps de 1 heure ou moins.")
+
+// L'ordre part a la cloture de la bougie precedente : il est execute a l'ouverture de la bougie de 9h00.
+int  hc    = hour(time_close, TZ)
+int  mc    = minute(time_close, TZ)
+int  dc    = dayofweek(time_close, TZ)
+bool dayOk = (dc >= dayofweek.tuesday and dc <= dayofweek.friday) or (monday and dc == dayofweek.monday)
+
+if dayOk and hc == hIn and mc == 0
+    strategy.entry("Short", strategy.short, comment = "Vente 9h")
+    strategy.exit("SL", "Short", loss = slPips * 0.0001 / syminfo.mintick, comment_loss = "SL")
+
+if hc >= hOut and strategy.position_size < 0
+    strategy.close("Short", comment = "Cloture 13h")
+
+bgcolor(hour(time, TZ) >= hIn and hour(time, TZ) < hOut and dayOk ? color.new(color.orange, 92) : na)

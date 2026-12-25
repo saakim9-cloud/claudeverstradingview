@@ -1,0 +1,24 @@
+//@version=5
+// Sell EURUSD at 9:00 London time, close at 13:00, Monday to Friday.
+// Use a 5m, 15m, 30m or 1h chart: orders fill at the open of the 9:00 and 13:00 bars.
+// Commission: 0.005% per order = 1 basis point per round trip, spread included. Set it to your broker's real cost.
+strategy("EURUSD London Morning Short", overlay=true, initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity, default_qty_value=100,
+     commission_type=strategy.commission.percent, commission_value=0.005)
+
+stop_pct = input.float(1.0, "Stop loss (%)", minval=0.1, step=0.1)
+
+if not timeframe.isminutes or timeframe.multiplier > 60 or 60 % timeframe.multiplier != 0
+    runtime.error("Use a 5m, 15m, 30m or 1h chart.")
+
+// London clock at the bar's close, summer time included.
+london_min = hour(time_close, "Europe/London") * 60 + minute(time_close, "Europe/London")
+london_day = dayofweek(time_close, "Europe/London")
+weekday    = london_day != dayofweek.saturday and london_day != dayofweek.sunday
+
+if weekday and london_min == 9 * 60
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Stop", "Short", stop=close * (1 + stop_pct / 100))
+
+if strategy.position_size < 0 and london_min >= 13 * 60
+    strategy.close("Short", comment="13:00")

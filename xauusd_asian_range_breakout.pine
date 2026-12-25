@@ -1,0 +1,92 @@
+//@version=6
+// Or (XAUUSD) : cassure du range asiatique, filtree par la taille du range.
+// Heures de PARIS : range 1h-6h, entree au premier cote casse apres 6h, cloture a 18h, stop = taille du range.
+// Les calculs sont faits en heure de Londres (Paris - 1 h, toute l'annee). Graphique : 15 minutes ou moins.
+strategy("Or - cassure range asiatique (6h Paris)", overlay = true, initial_capital = 10000,
+     default_qty_type = strategy.fixed, default_qty_value = 1,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.16,
+     margin_long = 5, margin_short = 5) // 0,16 $ par once et par execution = 0,32 $ aller-retour
+
+float riskUsd = input.float(100, "Risque par trade ($)", minval = 1)
+float minPct  = input.float(35, "Range minimum (% de l'amplitude moyenne)", minval = 0)
+float maxPct  = input.float(55, "Range maximum (% de l'amplitude moyenne)", minval = 1)
+int   nDays   = input.int(14, "Jours pour l'amplitude moyenne", minval = 5, maxval = 50)
+bool  useMa   = input.bool(false, "Garder seulement le sens de la tendance 20 jours")
+
+if timeframe.in_seconds() > 900
+    runtime.error("Utiliser une unite de temps de 15 minutes ou moins.")
+
+string TZ     = "Europe/London"
+int    openH  = hour(time, TZ)
+int    dow    = dayofweek(time, TZ)
+bool   week   = dow != dayofweek.saturday and dow != dayofweek.sunday
+int    dayId  = year(time, TZ) * 10000 + month(time, TZ) * 100 + dayofmonth(time, TZ)
+bool   newDay = dayId != dayId[1]
+int    endH   = hour(time_close, TZ)
+int    endM   = minute(time_close, TZ)
+
+// --- Amplitude journaliere moyenne et moyenne 20 jours (jours de semaine termines uniquement)
+var array<float> ranges = array.new<float>()
+var array<float> closes = array.new<float>()
+var float dH = na
+var float dL = na
+var float aH = na
+var float aL = na
+if newDay
+    if week[1] and not na(dH)
+        array.push(ranges, dH - dL)
+        array.push(closes, close[1])
+        if array.size(ranges) > nDays
+            array.shift(ranges)
+        if array.size(closes) > 20
+            array.shift(closes)
+    dH := high
+    dL := low
+    aH := na
+    aL := na
+else
+    dH := math.max(dH, high)
+    dL := math.min(dL, low)
+
+// --- Range asiatique : 0h-5h Londres = 1h-6h Paris
+if week and openH < 5
+    aH := na(aH) ? high : math.max(aH, high)
+    aL := na(aL) ? low : math.min(aL, low)
+
+float avgDay = array.size(ranges) >= nDays ? array.avg(ranges) : na
+float rng    = aH - aL
+float pct    = rng / avgDay * 100
+bool  at6    = week and endH == 5 and endM == 0
+bool  sizeOk = not na(pct) and pct >= minPct and pct < maxPct
+bool  maOk   = array.size(closes) >= 20
+float lastC  = maOk ? array.last(closes) : na
+float ma20   = maOk ? array.avg(closes) : na
+bool  longOk  = not useMa or lastC > ma20
+bool  shortOk = not useMa or lastC < ma20
+
+// --- Ordres poses a 6h Paris ; le premier execute annule l'autre
+if at6
+    if sizeOk
+        float qty   = riskUsd / rng
+        float ticks = rng / syminfo.mintick
+        string info = " | range " + str.tostring(rng, "#.##") + " $ (" + str.tostring(pct, "#") + " %) | taille " + str.tostring(qty / 100, "#.###") + " lot"
+        if longOk
+            strategy.entry("Achat", strategy.long, qty = qty, stop = aH + syminfo.mintick, oca_name = "asie", oca_type = strategy.oca.cancel, alert_message = "OR : ACHAT, cassure de " + str.tostring(aH, "#.##") + ", stop vers " + str.tostring(aH - rng, "#.##") + info)
+            strategy.exit("Stop achat", "Achat", loss = ticks, alert_message = "OR : stop achat touche")
+        if shortOk
+            strategy.entry("Vente", strategy.short, qty = qty, stop = aL - syminfo.mintick, oca_name = "asie", oca_type = strategy.oca.cancel, alert_message = "OR : VENTE, cassure de " + str.tostring(aL, "#.##") + ", stop vers " + str.tostring(aL + rng, "#.##") + info)
+            strategy.exit("Stop vente", "Vente", loss = ticks, alert_message = "OR : stop vente touche")
+        alert("OR 6h : range valide. Haut " + str.tostring(aH, "#.##") + " / bas " + str.tostring(aL, "#.##") + info, alert.freq_once_per_bar_close)
+    else
+        alert("OR 6h : pas de trade aujourd'hui (range " + str.tostring(pct, "#") + " %)", alert.freq_once_per_bar_close)
+
+// --- 18h Paris : on ferme tout
+if endH >= 17 or not week
+    strategy.cancel_all()
+    if strategy.position_size != 0
+        strategy.close_all(comment = "18h", alert_message = "OR 18h : cloture")
+
+bool show = week and openH >= 5 and openH < 17
+plot(show ? aH : na, "Haut Asie", color = sizeOk ? color.teal : color.gray, style = plot.style_linebr, linewidth = 2)
+plot(show ? aL : na, "Bas Asie", color = sizeOk ? color.red : color.gray, style = plot.style_linebr, linewidth = 2)
+bgcolor(week and openH < 5 ? color.new(color.blue, 93) : na, title = "Range asiatique")

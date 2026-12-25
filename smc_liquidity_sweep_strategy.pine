@@ -1,0 +1,141 @@
+//@version=5
+// Asian-range liquidity sweep -> market structure shift -> retest. Intended for XAUUSD on the 5-minute chart.
+// RESEARCH ONLY: this logic lost money in testing on 2026 gold data. Do not trade it live.
+strategy("SMC Asian Sweep + MSS (XAUUSD 5m)", overlay=true, pyramiding=0,
+     initial_capital=10000, default_qty_type=strategy.fixed,
+     commission_type=strategy.commission.cash_per_contract, commission_value=0.15,
+     slippage=3, margin_long=5, margin_short=5)
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+ny_only     = input.bool(false, "Overlap window only (14:30-17:00 Paris)", group="Entry")
+use_retest  = input.bool(true,  "Enter on 50% retest (off = market)",      group="Entry")
+use_bias    = input.bool(true,  "Require H1 structure bias",               group="Entry")
+sweep_bars  = input.int(24,     "Max bars from sweep to MSS", minval=1,    group="Entry")
+order_bars  = input.int(12,     "Retest order lifetime (bars)", minval=1,  group="Entry")
+split_exit  = input.bool(true,  "50% at 2R, break-even, rest at 4R (off = all at 2R)", group="Risk")
+risk_pct    = input.float(1.0,  "Risk per trade (%)", minval=0.1, step=0.1, group="Risk")
+min_risk    = input.float(0.07, "Minimum stop distance (% of price)", step=0.01, group="Risk")
+
+if not (timeframe.isminutes and timeframe.multiplier == 5)
+    runtime.error("Use this strategy on the 5-minute chart.")
+
+// ─── TIME ─────────────────────────────────────────────────────────────────────
+utc_hour  = hour(time, "UTC")
+paris_min = hour(time, "Europe/Paris") * 60 + minute(time, "Europe/Paris")
+in_asia   = utc_hour < 6
+in_window = paris_min >= (ny_only ? 870 : 540) and paris_min < 1020
+new_day   = ta.change(dayofmonth(time, "UTC")) != 0
+
+// ─── H1 BIAS: direction of the last close through a confirmed swing ───────────
+h1_bias() =>
+    var float swing_high = na
+    var float swing_low  = na
+    var int   dir        = 0
+    p_high = ta.pivothigh(high, 3, 3)
+    p_low  = ta.pivotlow(low, 3, 3)
+    if not na(p_high)
+        swing_high := p_high
+    if not na(p_low)
+        swing_low := p_low
+    if close > swing_high
+        dir := 1
+    else if close < swing_low
+        dir := -1
+    dir[1]
+// [1] + lookahead_on = last CLOSED hour only, so no repainting.
+bias = request.security(syminfo.tickerid, "60", h1_bias(), lookahead=barmerge.lookahead_on)
+
+// ─── M5 STRUCTURE ─────────────────────────────────────────────────────────────
+atr     = ta.atr(14)
+last_ph = fixnan(ta.pivothigh(high, 2, 2))
+last_pl = fixnan(ta.pivotlow(low, 2, 2))
+strong  = math.abs(close - open) >= 0.5 * (high - low) and high - low >= atr
+
+// ─── ASIAN RANGE AND SWEEPS ───────────────────────────────────────────────────
+var float asia_high  = na
+var float asia_low   = na
+var float sweep_low  = na
+var float sweep_high = na
+var int   low_bar    = na
+var int   high_bar   = na
+var bool  long_done  = false
+var bool  short_done = false
+
+if new_day
+    asia_high  := na
+    asia_low   := na
+    sweep_low  := na
+    sweep_high := na
+    long_done  := false
+    short_done := false
+
+if in_asia
+    asia_high := na(asia_high) ? high : math.max(asia_high, high)
+    asia_low  := na(asia_low)  ? low  : math.min(asia_low, low)
+else
+    if low < asia_low and (na(sweep_low) or low < sweep_low)
+        sweep_low := low
+        low_bar   := bar_index
+    if high > asia_high and (na(sweep_high) or high > sweep_high)
+        sweep_high := high
+        high_bar   := bar_index
+
+// ─── SIGNALS ──────────────────────────────────────────────────────────────────
+var float entry_ref  = na
+var float stop_ref   = na
+var float tp1        = na
+var float tp2        = na
+var int   order_bar  = na
+var bool  pending    = false
+var bool  be_active  = false
+
+if strategy.position_size != 0
+    pending := false
+if pending and bar_index - order_bar >= order_bars
+    strategy.cancel_all()
+    pending := false
+
+ready = strategy.position_size == 0 and not pending and not in_asia and in_window and strong
+
+long_sig = ready and not long_done and not na(sweep_low) and bar_index - low_bar <= sweep_bars and
+     close > open and close > last_ph and close > asia_low and (not use_bias or bias == 1)
+short_sig = ready and not long_sig and not short_done and not na(sweep_high) and bar_index - high_bar <= sweep_bars and
+     close < open and close < last_pl and close < asia_high and (not use_bias or bias == -1)
+
+if long_sig or short_sig
+    dir = long_sig ? 1 : -1
+    if long_sig
+        long_done := true
+    else
+        short_done := true
+    entry_ref := use_retest ? (long_sig ? (sweep_low + high) / 2 : (sweep_high + low) / 2) : close
+    stop_ref  := long_sig ? sweep_low - 0.1 * atr : sweep_high + 0.1 * atr
+    risk = (entry_ref - stop_ref) * dir
+    if risk >= min_risk / 100 * entry_ref
+        tp1       := entry_ref + 2 * risk * dir
+        tp2       := entry_ref + 4 * risk * dir
+        order_bar := bar_index
+        pending   := true
+        be_active := false
+        qty = strategy.equity * risk_pct / 100 / (risk * syminfo.pointvalue)
+        strategy.entry("SMC", long_sig ? strategy.long : strategy.short, qty=qty, limit=use_retest ? entry_ref : na)
+        if split_exit
+            strategy.exit("TP1", "SMC", qty_percent=50, stop=stop_ref, limit=tp1)
+            strategy.exit("TP2", "SMC", stop=stop_ref, limit=tp2)
+        else
+            strategy.exit("TP1", "SMC", stop=stop_ref, limit=tp1)
+
+// ─── MANAGEMENT ───────────────────────────────────────────────────────────────
+is_long = strategy.position_size > 0
+if split_exit and strategy.position_size != 0 and not be_active and (is_long ? high >= tp1 : low <= tp1)
+    be_active := true
+    strategy.exit("TP2", "SMC", stop=strategy.position_avg_price, limit=tp2)
+if paris_min >= 1255
+    strategy.close_all(comment="21:00")
+
+// ─── PLOTS ────────────────────────────────────────────────────────────────────
+plot(in_asia ? na : asia_high, "Asian high", color.new(color.red, 30),  style=plot.style_linebr)
+plot(in_asia ? na : asia_low,  "Asian low",  color.new(color.teal, 30), style=plot.style_linebr)
+plotshape(long_sig,  "Long MSS",  shape.triangleup,   location.belowbar, color.teal, size=size.small)
+plotshape(short_sig, "Short MSS", shape.triangledown, location.abovebar, color.red,  size=size.small)
+bgcolor(in_asia ? color.new(color.gray, 92) : na, title="Asian session")

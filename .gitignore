@@ -1,0 +1,4 @@
+backtests/raw/
+backtests/*.npz
+__pycache__/
+*.csv

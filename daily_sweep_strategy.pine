@@ -3,7 +3,7 @@
 // From the source video: PDH / PDL / 50% levels, sweep + reclaim, TP1 = 50%, TP2 = opposite extreme,
 // no trade when price chops around the 50%.
 // Assumptions (not stated in the video): stop behind the sweep wick, reclaim = one bar close,
-// chop = N closes across the 50%, one trade per side per day, flat at end of day, costs, risk sizing.
+// skip trades whose stop is under min_stop, chop = N closes across the 50%, one trade per side per day, flat at end of day, costs, risk sizing.
 strategy(
      title             = "Daily Sweep M15 (XAUUSD)",
      overlay           = true,
@@ -19,6 +19,7 @@ strategy(
 risk_pct    = input.float(1.0, "Risk per trade (% equity)", step=0.1, minval=0.1)
 tp1_pct     = input.float(50,  "Position closed at TP1 (%)", minval=1, maxval=100)
 sl_buffer   = input.float(0.1, "Stop buffer beyond wick (x ATR 14)", step=0.05, minval=0)
+min_stop    = input.float(5.0, "Minimum stop distance ($), skip the trade below", step=0.5, minval=0)
 max_crosses = input.int(3,     "No trade after N closes across the 50%", minval=1)
 flat_eod    = input.bool(true, "Close at end of day")
 
@@ -57,25 +58,33 @@ if low < pdl
 // ─── SIGNALS ──────────────────────────────────────────────────────────────────
 can_trade = strategy.position_size == 0 and crosses < max_crosses and not session.islastbar and barstate.isconfirmed
 
-short_signal = can_trade and not short_done and not na(sweep_high) and close < pdh and close > mid
-long_signal  = can_trade and not long_done  and not na(sweep_low)  and close > pdl and close < mid
+short_setup = can_trade and not short_done and not na(sweep_high) and close < pdh and close > mid
+long_setup  = can_trade and not long_done  and not na(sweep_low)  and close > pdl and close < mid
+
+short_sl = sweep_high + atr * sl_buffer
+long_sl  = sweep_low  - atr * sl_buffer
+
+short_signal = short_setup and short_sl - close >= min_stop
+long_signal  = long_setup  and close - long_sl  >= min_stop
+
+// A setup skipped for a tight stop still uses up that side for the day
+if short_setup
+    short_done := true
+if long_setup
+    long_done := true
 
 // ─── ORDERS ───────────────────────────────────────────────────────────────────
 if short_signal
-    sl  = sweep_high + atr * sl_buffer
-    qty = strategy.equity * risk_pct / 100 / (sl - close)
+    qty = strategy.equity * risk_pct / 100 / (short_sl - close)
     strategy.entry("Short", strategy.short, qty=qty)
-    strategy.exit("S-TP1", "Short", qty_percent=tp1_pct, stop=sl, limit=mid)
-    strategy.exit("S-TP2", "Short", stop=sl, limit=pdl)
-    short_done := true
+    strategy.exit("S-TP1", "Short", qty_percent=tp1_pct, stop=short_sl, limit=mid)
+    strategy.exit("S-TP2", "Short", stop=short_sl, limit=pdl)
 
 if long_signal
-    sl  = sweep_low - atr * sl_buffer
-    qty = strategy.equity * risk_pct / 100 / (close - sl)
+    qty = strategy.equity * risk_pct / 100 / (close - long_sl)
     strategy.entry("Long", strategy.long, qty=qty)
-    strategy.exit("L-TP1", "Long", qty_percent=tp1_pct, stop=sl, limit=mid)
-    strategy.exit("L-TP2", "Long", stop=sl, limit=pdh)
-    long_done := true
+    strategy.exit("L-TP1", "Long", qty_percent=tp1_pct, stop=long_sl, limit=mid)
+    strategy.exit("L-TP2", "Long", stop=long_sl, limit=pdh)
 
 // new_day is a fallback for shortened sessions
 if flat_eod and strategy.position_size != 0 and (session.islastbar or new_day)

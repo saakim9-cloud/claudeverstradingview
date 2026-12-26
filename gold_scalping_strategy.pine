@@ -62,6 +62,23 @@ if short_condition
     strategy.entry("Short", strategy.short, comment="SELL")
     strategy.exit("Exit Short", "Short", stop=sl_price, limit=tp_price)
 
+// ─── EXPECTANCY (net of commission + slippage) ────────────────────────────────
+// Closed-trade P&L is already net: commission is deducted and slippage is in the fill prices.
+var float total_fees = 0.0
+if strategy.closedtrades > nz(strategy.closedtrades[1])
+    for i = nz(strategy.closedtrades[1]) to strategy.closedtrades - 1
+        total_fees += strategy.closedtrades.commission(i)
+
+n_trades  = strategy.closedtrades
+p_win     = n_trades > 0 ? strategy.wintrades  / n_trades : na
+p_loss    = n_trades > 0 ? strategy.losstrades / n_trades : na
+avg_win   = strategy.wintrades  > 0 ? strategy.grossprofit / strategy.wintrades  : 0.0
+avg_loss  = strategy.losstrades > 0 ? strategy.grossloss   / strategy.losstrades : 0.0
+exp_net   = p_win * avg_win - p_loss * avg_loss
+avg_fees  = n_trades > 0 ? total_fees / n_trades : na
+exp_gross = exp_net + avg_fees
+exp_r     = avg_loss > 0 ? exp_net / avg_loss : na  // 1R = average net loss
+
 // ─── PLOTS ────────────────────────────────────────────────────────────────────
 plot(ema_fast, title="EMA 9",  color=color.new(color.blue,   0), linewidth=2)
 plot(ema_slow, title="EMA 21", color=color.new(color.orange, 0), linewidth=2)
@@ -82,7 +99,7 @@ plotshape(short_condition, title="SELL Signal", style=shape.labeldown,
 bgcolor(in_session ? color.new(color.yellow, 93) : na, title="Trading Session")
 
 // ─── INFO TABLE ───────────────────────────────────────────────────────────────
-var table info = table.new(position.top_right, 2, 6,
+var table info = table.new(position.top_right, 2, 13,
      bgcolor       = color.new(color.black, 80),
      border_color  = color.new(color.white, 60),
      border_width  = 1)
@@ -103,3 +120,18 @@ if barstate.islast
     sess_col = in_session ? color.green : color.red
     sess_txt = in_session ? "ACTIVE" : "CLOSED"
     table.cell(info, 1, 5, sess_txt, text_color=sess_col, text_size=size.small)
+    exp_col = exp_net > 0 ? color.green : color.red
+    table.cell(info, 0, 6, "Trades",     text_color=color.white,  text_size=size.small)
+    table.cell(info, 1, 6, str.tostring(n_trades), text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 7, "Win Rate",   text_color=color.white,  text_size=size.small)
+    table.cell(info, 1, 7, str.tostring(p_win * 100, "#.#") + "%", text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 8, "Avg Win / Loss", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 8, str.tostring(avg_win, "#.##") + " / " + str.tostring(avg_loss, "#.##"), text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 9, "Expectancy before fees", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 9, str.tostring(exp_gross, "#.##"), text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 10, "Fees / Trade", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 10, str.tostring(avg_fees, "#.##"), text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 11, "Net Expectancy", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 11, str.tostring(exp_net, "#.##"), text_color=exp_col, text_size=size.small)
+    table.cell(info, 0, 12, "Net Expectancy (R)", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 12, str.tostring(exp_r, "#.##") + "R", text_color=exp_col, text_size=size.small)

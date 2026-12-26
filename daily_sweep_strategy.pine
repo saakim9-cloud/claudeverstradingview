@@ -1,0 +1,89 @@
+//@version=6
+// Daily candle liquidity sweep, M15 entry.
+// From the source video: PDH / PDL / 50% levels, sweep + reclaim, TP1 = 50%, TP2 = opposite extreme,
+// no trade when price chops around the 50%.
+// Assumptions (not stated in the video): stop behind the sweep wick, reclaim = one bar close,
+// chop = N closes across the 50%, one trade per side per day, flat at end of day, costs, risk sizing.
+strategy(
+     title             = "Daily Sweep M15 (XAUUSD)",
+     overlay           = true,
+     initial_capital   = 10000,
+     commission_type   = strategy.commission.cash_per_contract,
+     commission_value  = 0.15,
+     slippage          = 5,
+     margin_long       = 1,
+     margin_short      = 1
+ )
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+risk_pct    = input.float(1.0, "Risk per trade (% equity)", step=0.1, minval=0.1)
+tp1_pct     = input.float(50,  "Position closed at TP1 (%)", minval=1, maxval=100)
+sl_buffer   = input.float(0.1, "Stop buffer beyond wick (x ATR 14)", step=0.05, minval=0)
+max_crosses = input.int(3,     "No trade after N closes across the 50%", minval=1)
+flat_eod    = input.bool(true, "Close at end of day")
+
+if timeframe.in_seconds() >= timeframe.in_seconds("D")
+    runtime.error("Use an intraday timeframe (M15 intended).")
+
+// ─── PREVIOUS DAY LEVELS ([1] + lookahead_on = closed day only, no repaint) ───
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+mid     = (pdh + pdl) / 2
+atr     = ta.atr(14)
+new_day = timeframe.change("D")
+
+// ─── DAILY STATE ──────────────────────────────────────────────────────────────
+var float sweep_high = na
+var float sweep_low  = na
+var int   crosses    = 0
+var bool  short_done = false
+var bool  long_done  = false
+
+crossed_mid = (close > mid) != (close[1] > mid)
+
+if new_day
+    sweep_high := na
+    sweep_low  := na
+    crosses    := 0
+    short_done := false
+    long_done  := false
+else if crossed_mid
+    crosses += 1
+
+if high > pdh
+    sweep_high := math.max(nz(sweep_high, high), high)
+if low < pdl
+    sweep_low := math.min(nz(sweep_low, low), low)
+
+// ─── SIGNALS ──────────────────────────────────────────────────────────────────
+can_trade = strategy.position_size == 0 and crosses < max_crosses and not session.islastbar and barstate.isconfirmed
+
+short_signal = can_trade and not short_done and not na(sweep_high) and close < pdh and close > mid
+long_signal  = can_trade and not long_done  and not na(sweep_low)  and close > pdl and close < mid
+
+// ─── ORDERS ───────────────────────────────────────────────────────────────────
+if short_signal
+    sl  = sweep_high + atr * sl_buffer
+    qty = strategy.equity * risk_pct / 100 / (sl - close)
+    strategy.entry("Short", strategy.short, qty=qty)
+    strategy.exit("S-TP1", "Short", qty_percent=tp1_pct, stop=sl, limit=mid)
+    strategy.exit("S-TP2", "Short", stop=sl, limit=pdl)
+    short_done := true
+
+if long_signal
+    sl  = sweep_low - atr * sl_buffer
+    qty = strategy.equity * risk_pct / 100 / (close - sl)
+    strategy.entry("Long", strategy.long, qty=qty)
+    strategy.exit("L-TP1", "Long", qty_percent=tp1_pct, stop=sl, limit=mid)
+    strategy.exit("L-TP2", "Long", stop=sl, limit=pdh)
+    long_done := true
+
+// new_day is a fallback for shortened sessions
+if flat_eod and strategy.position_size != 0 and (session.islastbar or new_day)
+    strategy.close_all(comment="EOD", immediately=true)
+
+// ─── PLOTS ────────────────────────────────────────────────────────────────────
+plot(pdh, "PDH", color=new_day ? na : color.red,   style=plot.style_linebr)
+plot(pdl, "PDL", color=new_day ? na : color.green, style=plot.style_linebr)
+plot(mid, "50%", color=new_day ? na : color.gray,  style=plot.style_linebr)
+plotshape(short_signal, "Sell", shape.labeldown, location.abovebar, color.red,   text="SELL", textcolor=color.white)
+plotshape(long_signal,  "Buy",  shape.labelup,   location.belowbar, color.green, text="BUY",  textcolor=color.white)

@@ -1,0 +1,534 @@
+//@version=6
+indicator("Smart Market Structure · SMC", "SMC Structure", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500, max_bars_back = 1000)
+
+// Every mark is computed after the candle closes, so it never changes or disappears afterwards
+// Zones (OB, M OB, BB, FVG) are removed from the chart once they are invalidated
+
+// ─── Settings ────────────────────────────────────────────────────────────────
+const string G1 = "Structure"
+const string G2 = "Zones"
+const string G3 = "Liquidity"
+const string G4 = "CRT model"
+const string G5 = "Style"
+
+showMajor  = input.bool(true, "Major structure (BOS · MSS)", group = G1)
+showMinor  = input.bool(true, "Minor structure (B/BOS · M/SHIFT)", group = G1)
+showSwings = input.bool(true, "Swing names (HH · HL · LH · LL)", group = G1)
+majorLen   = input.int(10, "Major structure length (bars)", minval = 3, maxval = 50, group = G1, tooltip = "Bars needed on each side to confirm a high or low. Larger number = fewer, more important swings")
+minorLen   = input.int(3, "Minor structure length (bars)", minval = 1, maxval = 20, group = G1)
+
+showOB     = input.bool(true, "Order block (OB)", group = G2)
+showMOB    = input.bool(true, "Strong MSS order block (M OB)", group = G2)
+showBB     = input.bool(true, "Breaker block (BB)", group = G2)
+showFVG    = input.bool(true, "Fair value gap (FVG)", group = G2)
+maxZones   = input.int(2, "Max zones of each type", minval = 1, maxval = 10, group = G2)
+fvgAtr     = input.float(0.5, "Smallest gap size (× ATR)", minval = 0, step = 0.1, group = G2)
+
+showPD     = input.bool(true, "Previous day high / low (PDH · PDL)", group = G3)
+showPDS    = input.bool(true, "Mark PDH / PDL sweeps", group = G3)
+showSWP    = input.bool(true, "Swing liquidity sweeps (SWP X)", group = G3)
+showIDM    = input.bool(true, "Inducement (IDM X)", group = G3)
+
+showCRT    = input.bool(true, "CRT model", group = G4)
+crtTf      = input.string("Auto", "CRT candle timeframe", options = ["Auto", "60", "240", "D", "W", "M"], group = G4, tooltip = "Auto: up to 5m = 1H, 15m = 4H, 1H = daily, 4H = weekly, daily = monthly")
+maxCRT     = input.int(1, "Models shown", minval = 1, maxval = 10, group = G4)
+
+bullCol    = input.color(#3DD68C, "Bullish", group = G5, inline = "c1")
+bearCol    = input.color(#FF4757, "Bearish", group = G5, inline = "c1")
+fvgCol     = input.color(#C9A227, "FVG", group = G5, inline = "c1")
+mobBullCol = input.color(#14A08F, "M OB bullish", group = G5, inline = "c2")
+mobBearCol = input.color(#B4459A, "M OB bearish", group = G5, inline = "c2")
+txtSize    = input.int(10, "Text size", minval = 6, maxval = 24, group = G5)
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+const int OB  = 1
+const int MOB = 2
+const int BB  = 3
+const int FVG = 4
+
+type Swing
+    float price
+    int   bar
+    bool  broken = false
+    float lastPivot
+
+type State
+    int majTrend = 0
+    int minTrend = 0
+
+type Idm
+    int   dir = 0
+    float price
+    int   bar
+    float limit
+    int   origin
+
+type Zone
+    int   kind
+    int   dir
+    float top
+    float bot
+    int   bar
+    box   bx
+    line  mid
+    label tag
+
+type Mark
+    label id
+    int   bar
+    string tip
+
+type Day
+    float hi
+    float lo
+    int   hiBar
+    int   loBar
+    bool  hiDone = false
+    bool  loDone = false
+
+type Htf
+    float hi
+    float lo
+    int   start
+    bool  used = false
+
+type Crt
+    int   dir
+    float target
+    float stop
+    int   deadline
+    bool  live = true
+    box   bx
+    line  hiLn
+    line  loLn
+    line  midLn
+    label hiLb
+    label loLb
+    label midLb
+    label c1Lb
+
+var Swing majHi = Swing.new()
+var Swing majLo = Swing.new()
+var Swing minHi = Swing.new()
+var Swing minLo = Swing.new()
+var State st    = State.new()
+var Idm   idm   = Idm.new()
+var Mark  markHi = Mark.new()
+var Mark  markLo = Mark.new()
+var Day   day   = Day.new()
+var Day   prev  = Day.new()
+var Htf   c1    = Htf.new()
+var Htf   c2    = Htf.new()
+var array<Zone> zones = array.new<Zone>()
+var array<Crt>  crts  = array.new<Crt>()
+
+const color NONE  = color(na)
+const int   RIGHT = 14
+color ink  = chart.fg_color
+color grey = color.new(chart.fg_color, 40)
+float atr  = ta.atr(14)
+
+// ─── Tooltips ─────────────────────────────────────────────────────────────
+tipBreak(string name, int dir) =>
+    bool up = dir > 0
+    switch name
+        "BOS"     => up ? "BOS · Bullish break of structure\nPrice closed above the last major high\nThe uptrend continues\nWait for a pullback into a zone instead of chasing" : "BOS · Bearish break of structure\nPrice closed below the last major low\nThe downtrend continues\nWait for a pullback into a zone instead of chasing"
+        "MSS"     => up ? "MSS · Major structure shifted bullish\nThe trend was down, then price closed above the last major high\nBuyers took control\nThe zone where the move started matters most on a pullback" : "MSS · Major structure shifted bearish\nThe trend was up, then price closed below the last major low\nSellers took control\nThe zone where the move started matters most on a pullback"
+        "B/BOS"   => up ? "B/BOS · Bullish minor break of structure\nPrice closed above a small high\nThe internal move up continues" : "B/BOS · Bearish minor break of structure\nPrice closed below a small low\nThe internal move down continues"
+        "M/SHIFT" => up ? "M/SHIFT · Minor structure shifted bullish\nThe internal move was down, then price closed above a small high\nAn early sign that may come before a major shift" : "M/SHIFT · Minor structure shifted bearish\nThe internal move was up, then price closed below a small low\nAn early sign that may come before a major shift"
+
+tipSwing(string name) =>
+    switch name
+        "HH" => "HH · Higher high than the previous one\nA sign of buyer strength"
+        "LH" => "LH · Lower high than the previous one\nA sign of buyer weakness"
+        "HL" => "HL · Higher low than the previous one\nA sign of seller weakness"
+        "LL" => "LL · Lower low than the previous one\nA sign of seller strength"
+
+tipSweep(string name) =>
+    switch name
+        "PDH SWP" => "PDH SWP · Previous day high swept\nThe wick went above yesterday's high, then price closed back below it\nStops above the high were taken\nA drop may follow if structure shifts"
+        "PDL SWP" => "PDL SWP · Previous day low swept\nThe wick went below yesterday's low, then price closed back above it\nStops below the low were taken\nA rise may follow if structure shifts"
+        "SWPH"    => "SWP X · Swing high liquidity swept\nThe wick went above a major high, then price closed back below it\nThis is a sweep, not a break of structure"
+        "SWPL"    => "SWP X · Swing low liquidity swept\nThe wick went below a major low, then price closed back above it\nThis is a sweep, not a break of structure"
+        "IDMH"    => "IDM X · Inducement taken\nPrice took the small high sitting just before the sell zone\nIt trapped early sellers\nThe zone above it is now clearer"
+        "IDML"    => "IDM X · Inducement taken\nPrice took the small low sitting just before the buy zone\nIt trapped early buyers\nThe zone below it is now clearer"
+        "CRTH"    => "CRT X · High of the big candle swept\nPrice went above the first candle, then closed back inside its range\nThe target is the low of the first candle\nThe model fails if price closes above the sweep wick"
+        "CRTL"    => "CRT X · Low of the big candle swept\nPrice went below the first candle, then closed back inside its range\nThe target is the high of the first candle\nThe model fails if price closes below the sweep wick"
+
+tipZone(int kind, int dir) =>
+    bool up = dir > 0
+    switch kind
+        OB  => up ? "OB · Bullish order block\nThe last down candle before the rise that broke structure\nA possible pullback zone for buys\nInvalid if price closes below it" : "OB · Bearish order block\nThe last up candle before the drop that broke structure\nA possible pullback zone for sells\nInvalid if price closes above it"
+        MOB => up ? "M OB · Bullish shift order block\nThe zone where a strong move started the structure shift\nThe dashed line is its midpoint\nInvalid if price closes below it" : "M OB · Bearish shift order block\nThe zone where a strong move started the structure shift\nThe dashed line is its midpoint\nInvalid if price closes above it"
+        BB  => up ? "BB · Bullish breaker\nA bearish order block that price closed above, so its role flipped\nNow a possible support zone\nInvalid if price closes below it" : "BB · Bearish breaker\nA bullish order block that price closed below, so its role flipped\nNow a possible resistance zone\nInvalid if price closes above it"
+        FVG => up ? "FVG · Bullish fair value gap\nPrice moved fast and left an area without two-sided trading\nPrice often comes back to it\nRemoved once fully filled" : "FVG · Bearish fair value gap\nPrice moved fast and left an area without two-sided trading\nPrice often comes back to it\nRemoved once fully filled"
+
+// ─── Drawing helpers ──────────────────────────────────────────────────────────────
+text_(int x, float y, string txt, string style, color col, string tip) =>
+    label.new(x, y, txt, color = NONE, style = style, textcolor = col, size = txtSize, tooltip = tip, text_font_family = font.family_monospace)
+
+// Mark above or below a wick. If the candle already has a mark, the text is added to it
+wickMark(bool top, int bar, float y, string txt, color col, string tip) =>
+    Mark m = top ? markHi : markLo
+    if not na(m.id) and m.bar == bar
+        m.tip := m.tip + "\n\n" + tip
+        label.set_text(m.id, label.get_text(m.id) + "\n" + txt)
+        label.set_tooltip(m.id, m.tip)
+    else
+        label id = text_(bar, y, txt, top ? label.style_label_down : label.style_label_up, col, tip)
+        if na(m.bar) or bar > m.bar
+            m.id  := id
+            m.bar := bar
+            m.tip := tip
+    m.bar
+
+breakMark(Swing sw, string name, int dir, bool minor) =>
+    color col = dir > 0 ? bullCol : bearCol
+    line.new(sw.bar, sw.price, bar_index, sw.price, color = col, style = minor ? line.style_dashed : line.style_solid)
+    // Break very close to a sweep mark: add the text to that mark instead of overlapping it
+    Mark m = dir > 0 ? markHi : markLo
+    if not na(m.id) and m.bar == sw.bar and bar_index - sw.bar < 8
+        wickMark(dir > 0, sw.bar, sw.price, name, col, tipBreak(name, dir))
+    else
+        text_(int(math.avg(sw.bar, bar_index)), sw.price, name, dir > 0 ? label.style_label_down : label.style_label_up, col, tipBreak(name, dir))
+    m.bar
+
+// ─── Zones ──────────────────────────────────────────────────────────────────
+method erase(Zone z) =>
+    box.delete(z.bx)
+    line.delete(z.mid)
+    label.delete(z.tag)
+    z.bx  := na
+    z.mid := na
+    z.tag := na
+
+// Removes the oldest zone when a type exceeds its limit
+trimZones(int kind) =>
+    int n = 0
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+            if z.kind == kind
+                n += 1
+                if n > maxZones
+                    z.erase()
+                    zones.remove(i)
+
+overlaps(Zone z, int dir, float top, float bot) =>
+    z.kind != FVG and z.dir == dir and z.top > bot and z.bot < top
+
+// Two overlapping zones in the same direction: keep only the newest
+addZone(int kind, int dir, float top, float bot, int bar) =>
+    bool exists = false
+    if kind != FVG and zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+            if overlaps(z, dir, top, bot)
+                z.erase()
+                if z.bar == bar and z.kind != BB
+                    exists := true
+                    z.kind := kind == MOB ? MOB : z.kind
+                else
+                    zones.remove(i)
+    if not exists
+        zones.push(Zone.new(kind, dir, top, bot, bar))
+    trimZones(kind)
+
+// A broken order block becomes a breaker, unless another zone already sits there
+toBreaker(int i) =>
+    Zone z    = zones.get(i)
+    bool busy = false
+    for o in zones
+        if overlaps(o, -z.dir, z.top, z.bot)
+            busy := true
+    if busy
+        zones.remove(i)
+    else
+        z.kind := BB
+        z.dir  := -z.dir
+    busy
+
+// Origin of the move: the extreme since the broken swing, and the last opposite candle there
+originZone(int dir, int fromBar) =>
+    int   n   = math.min(bar_index - fromBar, 500)
+    int   idx = 0
+    float ext = dir > 0 ? low : high
+    for i = 0 to n
+        float v = dir > 0 ? low[i] : high[i]
+        if (ext - v) * dir > 0
+            ext := v
+            idx := i
+    int k = idx
+    for j = idx to idx + 3
+        if (open[j] - close[j]) * dir > 0
+            k := j
+            break
+    float top = dir > 0 ? high[k] : ext
+    float bot = dir > 0 ? ext : low[k]
+    [top, bot, idx, k]
+
+// Strong displacement: the move is at least 2 × ATR and left a price gap
+isStrong(int dir, int idx) =>
+    bool gap = false
+    if idx >= 2
+        for i = 0 to idx - 2
+            if dir > 0 ? low[i] > high[i + 2] : high[i] < low[i + 2]
+                gap := true
+                break
+    float move = dir > 0 ? close - low[idx] : high[idx] - close
+    gap and move >= 2 * atr
+
+startIdm(int dir, float limit, int origin) =>
+    Swing sw = dir > 0 ? minLo : minHi
+    bool  ok = not na(sw.price) and sw.bar > origin and (sw.price - limit) * dir > 0
+    idm.dir    := dir
+    idm.limit  := limit
+    idm.origin := origin
+    idm.price  := ok ? sw.price : na
+    idm.bar    := ok ? sw.bar : na
+
+// ─── Structure ───────────────────────────────────────────────────────────────────
+newPivot(Swing sw, bool top, float price, int bar, bool named) =>
+    if named and not na(sw.lastPivot)
+        string name = top ? (price > sw.lastPivot ? "HH" : "LH") : (price < sw.lastPivot ? "LL" : "HL")
+        wickMark(top, bar, price, name, grey, tipSwing(name))
+    sw.lastPivot := price
+    sw.price     := price
+    sw.bar       := bar
+    sw.broken    := false
+
+majorStep(int dir, bool pdSwept) =>
+    Swing sw    = dir > 0 ? majHi : majLo
+    bool  broke = false
+    if not na(sw.price) and not sw.broken
+        float wick = dir > 0 ? high : low
+        if (close - sw.price) * dir > 0
+            broke := true
+            string name = st.majTrend == -dir ? "MSS" : "BOS"
+            if showMajor
+                breakMark(sw, name, dir, false)
+            [top, bot, idx, k] = originZone(dir, sw.bar)
+            addZone(name == "MSS" ? MOB : OB, dir, top, bot, bar_index - k)
+            startIdm(dir, dir > 0 ? top : bot, bar_index - idx)
+            sw.broken   := true
+            st.majTrend := dir
+        else if (wick - sw.price) * dir > 0
+            if showSWP and not pdSwept
+                line.new(sw.bar, sw.price, bar_index, sw.price, color = ink)
+                wickMark(dir > 0, bar_index, wick, "SWP X", ink, tipSweep(dir > 0 ? "SWPH" : "SWPL"))
+            // After a sweep, a break must close beyond the sweep wick itself
+            sw.price := wick
+            sw.bar   := bar_index
+    broke
+
+minorStep(int dir, bool majorBroke) =>
+    Swing sw = dir > 0 ? minHi : minLo
+    if not na(sw.price) and not sw.broken and (close - sw.price) * dir > 0
+        string name = st.minTrend == -dir ? "M/SHIFT" : "B/BOS"
+        if showMinor and not majorBroke
+            breakMark(sw, name, dir, true)
+        if name == "M/SHIFT" and not majorBroke
+            [top, bot, idx, k] = originZone(dir, sw.bar)
+            if isStrong(dir, idx)
+                addZone(MOB, dir, top, bot, bar_index - k)
+            startIdm(dir, dir > 0 ? top : bot, bar_index - idx)
+        sw.broken   := true
+        st.minTrend := dir
+
+// ─── Per-bar logic ───────────────────────────────────────────────────────────
+float majPh = ta.pivothigh(majorLen, majorLen)
+float majPl = ta.pivotlow(majorLen, majorLen)
+float minPh = ta.pivothigh(minorLen, minorLen)
+float minPl = ta.pivotlow(minorLen, minorLen)
+bool  newDay = timeframe.change("D")
+
+int    chartSec = timeframe.in_seconds()
+string htf      = crtTf != "Auto" ? crtTf : chartSec <= 300 ? "60" : chartSec <= 900 ? "240" : chartSec <= 3600 ? "D" : chartSec <= 14400 ? "W" : "M"
+string htfName  = htf == "60" ? "1H" : htf == "240" ? "4H" : "1" + htf
+bool   newHtf   = timeframe.change(htf)
+bool   crtOn    = showCRT and timeframe.in_seconds(htf) > chartSec
+
+if barstate.isconfirmed
+    // Swing highs and lows
+    if not na(majPh)
+        newPivot(majHi, true, majPh, bar_index - majorLen, showSwings)
+    if not na(majPl)
+        newPivot(majLo, false, majPl, bar_index - majorLen, showSwings)
+    if not na(minPh)
+        newPivot(minHi, true, minPh, bar_index - minorLen, false)
+        if idm.dir < 0 and na(idm.price) and minHi.bar > idm.origin and minPh < idm.limit
+            idm.price := minPh
+            idm.bar   := minHi.bar
+    if not na(minPl)
+        newPivot(minLo, false, minPl, bar_index - minorLen, false)
+        if idm.dir > 0 and na(idm.price) and minLo.bar > idm.origin and minPl > idm.limit
+            idm.price := minPl
+            idm.bar   := minLo.bar
+
+    // Previous day high and low
+    if newDay
+        prev := day
+        day  := Day.new(high, low, bar_index, bar_index)
+    else
+        if na(day.hi) or high > day.hi
+            day.hi    := high
+            day.hiBar := bar_index
+        if na(day.lo) or low < day.lo
+            day.lo    := low
+            day.loBar := bar_index
+
+    bool sweptHi = false
+    bool sweptLo = false
+    if showPDS and timeframe.isintraday
+        if not prev.hiDone and high > prev.hi
+            prev.hiDone := true
+            if close < prev.hi
+                sweptHi := true
+                line.new(prev.hiBar, prev.hi, bar_index, prev.hi, color = ink)
+                wickMark(true, bar_index, high, "PDH SWP", ink, tipSweep("PDH SWP"))
+        if not prev.loDone and low < prev.lo
+            prev.loDone := true
+            if close > prev.lo
+                sweptLo := true
+                line.new(prev.loBar, prev.lo, bar_index, prev.lo, color = ink)
+                wickMark(false, bar_index, low, "PDL SWP", ink, tipSweep("PDL SWP"))
+
+    // Inducement: checked before the breaks so the break candle itself does not count
+    if idm.dir != 0 and not na(idm.price)
+        bool taken = idm.dir > 0 ? low < idm.price : high > idm.price
+        if taken
+            if showIDM
+                line.new(idm.bar, idm.price, bar_index, idm.price, color = grey, style = line.style_dashed)
+                wickMark(idm.dir < 0, bar_index, idm.dir < 0 ? high : low, "IDM X", ink, tipSweep(idm.dir < 0 ? "IDMH" : "IDML"))
+            idm.dir := 0
+
+    // Breaks and sweeps
+    bool brokeUp = majorStep(1, sweptHi)
+    bool brokeDn = majorStep(-1, sweptLo)
+    minorStep(1, brokeUp)
+    minorStep(-1, brokeDn)
+
+    // Zone validity
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+            if z.kind == FVG
+                if z.dir > 0 ? low <= z.bot : high >= z.top
+                    z.erase()
+                    zones.remove(i)
+            else if z.dir > 0 ? close < z.bot : close > z.top
+                z.erase()
+                if z.kind == BB
+                    zones.remove(i)
+                else
+                    toBreaker(i)
+        trimZones(BB)
+
+    // New gaps
+    if low > high[2] and low - high[2] >= fvgAtr * atr
+        addZone(FVG, 1, low, high[2], bar_index - 1)
+    if high < low[2] and low[2] - high >= fvgAtr * atr
+        addZone(FVG, -1, low[2], high, bar_index - 1)
+
+    // CRT model
+    if crtOn
+        if newHtf
+            c1 := c2
+            c2 := Htf.new(high, low, bar_index)
+        else
+            c2.hi := math.max(nz(c2.hi, high), high)
+            c2.lo := math.min(nz(c2.lo, low), low)
+
+        for c in crts
+            if c.live
+                bool hit  = c.dir > 0 ? high >= c.target : low <= c.target
+                bool fail = c.dir > 0 ? close < c.stop : close > c.stop
+                if hit or fail or bar_index >= c.deadline
+                    c.live := false
+                    line.set_x2(c.hiLn, bar_index)
+                    line.set_x2(c.loLn, bar_index)
+                    line.set_x2(c.midLn, bar_index)
+                    label.set_x(c.hiLb, bar_index)
+                    label.set_x(c.loLb, bar_index)
+                    label.set_x(c.midLb, bar_index)
+
+        // The first move out of the first candle range must be a wick that closes back inside
+        bool bull = low < c1.lo
+        bool bear = high > c1.hi
+        if not na(c1.start) and not c2.used and (bull or bear)
+            c2.used := true
+            if bull != bear and close < c1.hi and close > c1.lo
+                float mid = math.avg(c1.hi, c1.lo)
+                int   end = c2.start - 1
+                Crt c = Crt.new(bull ? 1 : -1, bull ? c1.hi : c1.lo, bull ? low : high, bar_index + 3 * (c2.start - c1.start))
+                c.bx    := box.new(c1.start, c1.hi, end, c1.lo, border_color = grey, border_style = line.style_dotted, bgcolor = color.new(chart.fg_color, 92))
+                c.hiLn  := line.new(c1.start, c1.hi, bar_index, c1.hi, color = ink)
+                c.loLn  := line.new(c1.start, c1.lo, bar_index, c1.lo, color = ink)
+                c.midLn := line.new(c1.start, mid, bar_index, mid, color = grey, style = line.style_dashed)
+                c.hiLb  := text_(bar_index, c1.hi, bull ? "CRH · TARGET" : "CRH", label.style_label_left, ink, bull ? "CRH · High of the first candle\nTarget of the bullish model" : "CRH · High of the first candle\nIts liquidity was swept")
+                c.loLb  := text_(bar_index, c1.lo, bull ? "CRL" : "CRL · TARGET", label.style_label_left, ink, bull ? "CRL · Low of the first candle\nIts liquidity was swept" : "CRL · Low of the first candle\nTarget of the bearish model")
+                c.midLb := text_(bar_index, mid, "50%", label.style_label_left, grey, "Midpoint of the first candle range\nA possible first partial target")
+                c.c1Lb  := text_(int(math.avg(c1.start, end)), c1.hi, "C1 · " + htfName, label.style_label_up, grey, "The first candle of the model\nIts high and low are the range limits")
+                wickMark(bear, bar_index, bull ? low : high, "CRT X", ink, tipSweep(bull ? "CRTL" : "CRTH"))
+                crts.push(c)
+                if crts.size() > maxCRT
+                    Crt o = crts.shift()
+                    box.delete(o.bx)
+                    line.delete(o.hiLn)
+                    line.delete(o.loLn)
+                    line.delete(o.midLn)
+                    label.delete(o.hiLb)
+                    label.delete(o.loLb)
+                    label.delete(o.midLb)
+                    label.delete(o.c1Lb)
+
+// ─── Last-bar drawing ───────────────────────────────────────────────────────
+var line  pdhLn = na
+var line  pdlLn = na
+var label pdhLb = na
+var label pdlLb = na
+
+if barstate.islast
+    int right = bar_index + RIGHT
+
+    for z in zones
+        bool on = switch z.kind
+            OB  => showOB
+            MOB => showMOB
+            BB  => showBB
+            => showFVG
+        if on
+            float mid = math.avg(z.top, z.bot)
+            if na(z.bx)
+                color  col = z.kind == FVG ? fvgCol : z.kind == MOB ? (z.dir > 0 ? mobBullCol : mobBearCol) : z.dir > 0 ? bullCol : bearCol
+                string brd = z.kind == MOB ? line.style_dotted : z.kind == BB ? line.style_dashed : line.style_solid
+                string nam = z.kind == OB ? "OB" : z.kind == MOB ? "M OB" : z.kind == BB ? "BB" : "FVG"
+                z.bx  := box.new(z.bar, z.top, right, z.bot, border_color = color.new(col, 20), border_style = brd, bgcolor = color.new(col, z.kind == BB ? 82 : 72))
+                z.tag := text_(right, mid, nam, label.style_label_right, ink, tipZone(z.kind, z.dir))
+                if z.kind != OB
+                    z.mid := line.new(z.bar, mid, right - 5, mid, color = color.new(col, 30), style = z.kind == FVG ? line.style_dotted : line.style_dashed)
+            box.set_right(z.bx, right)
+            line.set_x2(z.mid, right - 5)
+            label.set_x(z.tag, right)
+
+    for c in crts
+        if c.live
+            line.set_x2(c.hiLn, bar_index + 4)
+            line.set_x2(c.loLn, bar_index + 4)
+            line.set_x2(c.midLn, bar_index + 4)
+            label.set_x(c.hiLb, bar_index + 4)
+            label.set_x(c.loLb, bar_index + 4)
+            label.set_x(c.midLb, bar_index + 4)
+
+    if showPD and timeframe.isintraday and not na(prev.hi)
+        if na(pdhLn)
+            pdhLn := line.new(prev.hiBar, prev.hi, right, prev.hi, color = ink)
+            pdlLn := line.new(prev.loBar, prev.lo, right, prev.lo, color = ink)
+            pdhLb := text_(right, prev.hi, "PDH", label.style_label_left, ink, "PDH · Previous day high\nMany stop orders sit above it\nWatch whether price sweeps it or closes above it")
+            pdlLb := text_(right, prev.lo, "PDL", label.style_label_left, ink, "PDL · Previous day low\nMany stop orders sit below it\nWatch whether price sweeps it or closes below it")
+        line.set_xy1(pdhLn, prev.hiBar, prev.hi)
+        line.set_xy2(pdhLn, right, prev.hi)
+        line.set_xy1(pdlLn, prev.loBar, prev.lo)
+        line.set_xy2(pdlLn, right, prev.lo)
+        label.set_xy(pdhLb, right, prev.hi)
+        label.set_xy(pdlLb, right, prev.lo)

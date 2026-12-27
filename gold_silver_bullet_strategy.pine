@@ -1,0 +1,143 @@
+//@version=6
+// ICT Silver Bullet (version classique). À utiliser sur un graphique M5.
+// 1. Sweep d'un swing   2. Cassure de structure (MSS)   3. Retour dans le FVG pendant la fenêtre
+// 4. SL derrière l'extrême du sweep, TP sur la liquidité opposée la plus proche offrant le R:R minimum
+strategy(
+     title            = "Gold Silver Bullet (XAUUSD)",
+     overlay          = true,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value= 5,
+     commission_type  = strategy.commission.cash_per_contract,
+     commission_value = 0.15,
+     slippage         = 3
+ )
+
+// ─── INPUTS (heures de New York ; +6 h en France, hors semaines de décalage) ──
+use_london = input.bool(true, "03h-04h New York (09h-10h France)", group="Fenêtres")
+use_am     = input.bool(true, "10h-11h New York (16h-17h France)", group="Fenêtres")
+use_pm     = input.bool(true, "14h-15h New York (20h-21h France)", group="Fenêtres")
+liq_len    = input.int(5, "Swing de liquidité : bougies de chaque côté", minval=2, group="Structure")
+sweep_life = input.int(24, "Durée de validité du sweep (bougies)", minval=1, group="Structure")
+min_rr     = input.float(2.0, "R:R minimum", minval=0, step=0.1, group="Risque")
+
+if timeframe.in_seconds() != 300
+    runtime.error("Cette stratégie est prévue pour un graphique M5.")
+
+// ─── FENÊTRES ─────────────────────────────────────────────────────────────────
+TZ = "America/New_York"
+f_window(int h) => (use_london and h == 3) or (use_am and h == 10) or (use_pm and h == 14)
+in_window   = f_window(hour(time, TZ))
+next_window = f_window(hour(time_close, TZ)) // la prochaine bougie est dans la fenêtre
+
+// ─── LIQUIDITÉ (sweep = mèche au-delà, clôture de retour) ─────────────────────
+var array<float> lows  = array.new<float>()
+var array<float> highs = array.new<float>()
+bool swept_low  = false
+bool swept_high = false
+if lows.size() > 0
+    for i = lows.size() - 1 to 0
+        if low < lows.get(i)
+            swept_low := swept_low or close > lows.get(i)
+            lows.remove(i)
+if highs.size() > 0
+    for i = highs.size() - 1 to 0
+        if high > highs.get(i)
+            swept_high := swept_high or close < highs.get(i)
+            highs.remove(i)
+liq_h = ta.pivothigh(liq_len, liq_len)
+liq_l = ta.pivotlow(liq_len, liq_len)
+if not na(liq_h)
+    highs.push(liq_h)
+if not na(liq_l)
+    lows.push(liq_l)
+
+// Petits swings servant à la cassure de structure
+var float st_high = na
+var float st_low  = na
+sth = ta.pivothigh(2, 2)
+stl = ta.pivotlow(2, 2)
+if not na(sth)
+    st_high := sth
+if not na(stl)
+    st_low := stl
+
+// ─── SÉQUENCE SWEEP → MSS → FVG ───────────────────────────────────────────────
+var int   dir       = 0  // 1 = sweep d'un bas (achat), -1 = sweep d'un haut (vente)
+var float extreme   = na
+var float mss_level = na
+var int   sweep_bar = na
+var bool  mss       = false
+var float fvg_entry = na
+
+if swept_low and not swept_high
+    dir       := 1
+    extreme   := low
+    mss_level := st_high
+    sweep_bar := bar_index
+    mss       := false
+    fvg_entry := na
+else if swept_high and not swept_low
+    dir       := -1
+    extreme   := high
+    mss_level := st_low
+    sweep_bar := bar_index
+    mss       := false
+    fvg_entry := na
+else if dir != 0
+    if bar_index - sweep_bar > sweep_life or (dir == 1 and low < extreme) or (dir == -1 and high > extreme)
+        dir := 0
+    else
+        if (dir == 1 and close > mss_level) or (dir == -1 and close < mss_level)
+            mss := true
+        if in_window and bar_index - sweep_bar >= 2 and na(fvg_entry)
+            if dir == 1 and low > high[2]
+                fvg_entry := low
+            if dir == -1 and high < low[2]
+                fvg_entry := high
+
+// ─── OBJECTIF ─────────────────────────────────────────────────────────────────
+float tp = na
+risk = math.abs(fvg_entry - extreme)
+if dir == 1
+    for h in highs
+        if h > close and h >= fvg_entry + risk * min_rr
+            tp := na(tp) ? h : math.min(tp, h)
+if dir == -1
+    for l in lows
+        if l < close and l <= fvg_entry - risk * min_rr
+            tp := na(tp) ? l : math.max(tp, l)
+
+// ─── ORDRES (un trade maximum par fenêtre) ────────────────────────────────────
+trades = strategy.closedtrades + strategy.opentrades
+var int   start_trades = 0
+var int   order_dir    = 0
+var float order_tp     = na
+if next_window and not in_window
+    start_trades := trades
+
+flat = strategy.position_size == 0
+// Annulation : fin de fenêtre, séquence invalidée ou objectif atteint sans nous
+if order_dir != 0 and flat and (not next_window or dir != order_dir or (order_dir == 1 ? high >= order_tp : low <= order_tp))
+    strategy.cancel_all()
+    order_dir := 0
+    dir := 0
+if order_dir != 0 and not flat
+    order_dir := 0
+    dir := 0
+
+signal = next_window and flat and order_dir == 0 and trades == start_trades and dir != 0 and mss and not na(fvg_entry) and not na(tp)
+if signal
+    order_dir := dir
+    order_tp  := tp
+    id = dir == 1 ? "Long" : "Short"
+    strategy.entry(id, dir == 1 ? strategy.long : strategy.short, limit=fvg_entry, comment=dir == 1 ? "BUY" : "SELL")
+    strategy.exit("Exit " + id, id, stop=extreme, limit=tp)
+
+// Pas de position gardée après 16h New York
+if hour(time_close, TZ) >= 16 and not flat
+    strategy.close_all("Fin de journée")
+
+// ─── AFFICHAGE ────────────────────────────────────────────────────────────────
+bgcolor(in_window ? color.new(color.yellow, 90) : na, title="Fenêtre Silver Bullet")
+plotshape(signal and dir == 1, "Ordre BUY", style=shape.labelup, location=location.belowbar, color=color.green, textcolor=color.white, text="BUY")
+plotshape(signal and dir == -1, "Ordre SELL", style=shape.labeldown, location=location.abovebar, color=color.red, textcolor=color.white, text="SELL")

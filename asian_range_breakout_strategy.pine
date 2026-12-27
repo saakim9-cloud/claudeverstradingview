@@ -1,0 +1,68 @@
+//@version=6
+// Cassure du range asiatique (XAUUSD, EURUSD). Graphique M5 ou M15.
+// Heures de New York ; France = +6 h (sauf quelques semaines par an aux changements d'heure).
+// 1. Range de 19h à 03h (01h-09h France)   2. Première cassure entre 03h et 12h (09h-18h France)
+// 3. Stop de l'autre côté du range         4. Pas de TP, sortie à 16h (22h France)
+strategy(
+     title            = "Asian Range Breakout",
+     overlay          = true,
+     initial_capital  = 100000,
+     commission_type  = strategy.commission.percent,
+     commission_value = 0.004,
+     slippage         = 0,
+     margin_long      = 0,
+     margin_short     = 0
+ )
+
+risk_pct = input.float(0.25, "Risque par trade (% du capital)", minval=0.01, step=0.05)
+
+if timeframe.in_seconds() > 900
+    runtime.error("Cette stratégie est prévue pour un graphique M15 ou inférieur.")
+
+// ─── HORAIRES ─────────────────────────────────────────────────────────────────
+TZ = "America/New_York"
+h_open   = hour(time, TZ)
+h_close  = hour(time_close, TZ)
+in_range = h_open >= 19 or h_open < 3
+new_range = in_range and not in_range[1]
+range_end = in_range and h_close == 3
+
+// ─── RANGE ASIATIQUE ──────────────────────────────────────────────────────────
+var float hi   = na
+var float lo   = na
+var int   bars = 0
+if new_range
+    hi   := high
+    lo   := low
+    bars := 1
+else if in_range
+    hi   := math.max(hi, high)
+    lo   := math.min(lo, low)
+    bars += 1
+
+// Jours fériés : on ignore un range auquel il manque plus de 40 % des bougies
+complete = bars >= 0.6 * 8 * 3600 / timeframe.in_seconds()
+
+// ─── ORDRES (le premier déclenché annule l'autre : un seul trade par jour) ────
+if new_range
+    strategy.cancel_all()
+    strategy.close_all("Nouveau jour")
+
+signal = range_end and complete and hi > lo
+if signal
+    qty = strategy.equity * risk_pct / 100 / ((hi - lo) * syminfo.pointvalue)
+    strategy.entry("Long", strategy.long, qty, stop=hi, oca_name="ARB", oca_type=strategy.oca.cancel, comment="BUY")
+    strategy.entry("Short", strategy.short, qty, stop=lo, oca_name="ARB", oca_type=strategy.oca.cancel, comment="SELL")
+    strategy.exit("Exit Long", "Long", stop=lo)
+    strategy.exit("Exit Short", "Short", stop=hi)
+
+if h_close >= 12 and h_close < 19 and strategy.position_size == 0
+    strategy.cancel_all()
+if h_close >= 16 and h_close < 19 and strategy.position_size != 0
+    strategy.close_all("Fin de journée")
+
+// ─── AFFICHAGE ────────────────────────────────────────────────────────────────
+show = in_range or h_open < 16
+plot(show ? hi : na, "Haut du range", color=color.green, linewidth=2, style=plot.style_linebr)
+plot(show ? lo : na, "Bas du range", color=color.red, linewidth=2, style=plot.style_linebr)
+bgcolor(in_range ? color.new(color.blue, 92) : na, title="Range asiatique")

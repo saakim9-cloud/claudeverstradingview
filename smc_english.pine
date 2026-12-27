@@ -10,6 +10,9 @@ const string G2 = "Zones"
 const string G3 = "Liquidity"
 const string G4 = "CRT model"
 const string G5 = "Style"
+const string G6 = "Signals"
+
+showSig    = input.bool(true, "BUY and SELL signals", group = G6, tooltip = "Shown on the first return to an OB, M OB or BB zone, once a candle closes rejecting it. Entry, stop and target are in the label tooltip.\nTested on 2025 gold: close to break-even on 15m, losing on 5m. Do not rely on them alone")
 
 showMajor  = input.bool(true, "Major structure (BOS · MSS)", group = G1)
 showMinor  = input.bool(true, "Minor structure (B/BOS · M/SHIFT)", group = G1)
@@ -72,6 +75,10 @@ type Zone
     box   bx
     line  mid
     label tag
+    int   born
+    float ext
+    bool  touched = false
+    bool  used = false
 
 type Mark
     label id
@@ -113,8 +120,8 @@ var Swing minHi = Swing.new()
 var Swing minLo = Swing.new()
 var State st    = State.new()
 var Idm   idm   = Idm.new()
-var Mark  markHi = Mark.new()
-var Mark  markLo = Mark.new()
+var array<Mark> marksHi = array.new<Mark>()
+var array<Mark> marksLo = array.new<Mark>()
 var Day   day   = Day.new()
 var Day   prev  = Day.new()
 var Htf   c1    = Htf.new()
@@ -167,31 +174,38 @@ tipZone(int kind, int dir) =>
 text_(int x, float y, string txt, string style, color col, string tip) =>
     label.new(x, y, txt, color = NONE, style = style, textcolor = col, size = txtSize, tooltip = tip, text_font_family = font.family_monospace)
 
+findMark(bool top, int bar) =>
+    array<Mark> marks = top ? marksHi : marksLo
+    Mark found = na
+    for m in marks
+        if m.bar == bar
+            found := m
+    found
+
 // Mark above or below a wick. If the candle already has a mark, the text is added to it
 wickMark(bool top, int bar, float y, string txt, color col, string tip) =>
-    Mark m = top ? markHi : markLo
-    if not na(m.id) and m.bar == bar
+    Mark m = findMark(top, bar)
+    if na(m)
+        array<Mark> marks = top ? marksHi : marksLo
+        label id = text_(bar, y, txt, top ? label.style_label_down : label.style_label_up, col, tip)
+        marks.push(Mark.new(id, bar, tip))
+        if marks.size() > 50
+            marks.shift()
+    else
         m.tip := m.tip + "\n\n" + tip
         label.set_text(m.id, label.get_text(m.id) + "\n" + txt)
         label.set_tooltip(m.id, m.tip)
-    else
-        label id = text_(bar, y, txt, top ? label.style_label_down : label.style_label_up, col, tip)
-        if na(m.bar) or bar > m.bar
-            m.id  := id
-            m.bar := bar
-            m.tip := tip
-    m.bar
+    bar
 
 breakMark(Swing sw, string name, int dir, bool minor) =>
     color col = dir > 0 ? bullCol : bearCol
     line.new(sw.bar, sw.price, bar_index, sw.price, color = col, style = minor ? line.style_dashed : line.style_solid)
     // Break very close to a sweep mark: add the text to that mark instead of overlapping it
-    Mark m = dir > 0 ? markHi : markLo
-    if not na(m.id) and m.bar == sw.bar and bar_index - sw.bar < 8
+    if bar_index - sw.bar < 8 and not na(findMark(dir > 0, sw.bar))
         wickMark(dir > 0, sw.bar, sw.price, name, col, tipBreak(name, dir))
     else
         text_(int(math.avg(sw.bar, bar_index)), sw.price, name, dir > 0 ? label.style_label_down : label.style_label_up, col, tipBreak(name, dir))
-    m.bar
+    sw.bar
 
 // ─── Zones ──────────────────────────────────────────────────────────────────
 method erase(Zone z) =>
@@ -231,7 +245,7 @@ addZone(int kind, int dir, float top, float bot, int bar) =>
                 else
                     zones.remove(i)
     if not exists
-        zones.push(Zone.new(kind, dir, top, bot, bar))
+        zones.push(Zone.new(kind, dir, top, bot, bar, born = bar_index))
     trimZones(kind)
 
 // A broken order block becomes a breaker, unless another zone already sits there
@@ -246,7 +260,24 @@ toBreaker(int i) =>
     else
         z.kind := BB
         z.dir  := -z.dir
+        z.born := bar_index
+        z.ext  := na
+        z.touched := false
+        z.used    := false
     busy
+
+// BUY or SELL on the current candle. Stop behind the zone, target at twice the risk
+signal(Zone z) =>
+    bool   buy    = z.dir > 0
+    float  stop   = buy ? math.min(z.ext, z.bot) : math.max(z.ext, z.top)
+    float  target = close + 2 * (close - stop)
+    string txt    = buy ? "BUY" : "SELL"
+    string why    = buy ? "BUY · Buy signal\nPrice returned to a buy zone for the first time, then closed above it with an up candle" : "SELL · Sell signal\nPrice returned to a sell zone for the first time, then closed below it with a down candle"
+    string lvls   = "\nEntry " + str.tostring(close, format.mintick) + "\nStop " + str.tostring(stop, format.mintick) + "\nTarget " + str.tostring(target, format.mintick) + "\nThe target is twice the risk"
+    wickMark(not buy, bar_index, buy ? low : high, txt, color.white, why + lvls)
+    Mark m = findMark(not buy, bar_index)
+    label.set_color(m.id, buy ? color.new(#089981, 0) : color.new(#F23645, 0))
+    label.set_textcolor(m.id, color.white)
 
 // Origin of the move: the extreme since the broken swing, and the last opposite candle there
 originZone(int dir, int fromBar) =>
@@ -423,6 +454,29 @@ if barstate.isconfirmed
                 else
                     toBreaker(i)
         trimZones(BB)
+
+    // BUY and SELL: first return to the zone, then a close that rejects it
+    // OB and BB only with the major trend; for M OB the shift that created it is enough
+    Zone buyZone  = na
+    Zone sellZone = na
+    for z in zones
+        if z.kind != FVG and not z.used and bar_index > z.born
+            bool up = z.dir > 0
+            if up ? low <= z.top : high >= z.bot
+                z.touched := true
+            if z.touched
+                z.ext := up ? math.min(nz(z.ext, low), low) : math.max(nz(z.ext, high), high)
+                if up ? close > z.top and close > open : close < z.bot and close < open
+                    z.used := true
+                    if z.kind == MOB or st.majTrend == z.dir
+                        if up
+                            buyZone := z
+                        else
+                            sellZone := z
+    if showSig and not na(buyZone)
+        signal(buyZone)
+    if showSig and not na(sellZone)
+        signal(sellZone)
 
     // New gaps
     if low > high[2] and low - high[2] >= fvgAtr * atr

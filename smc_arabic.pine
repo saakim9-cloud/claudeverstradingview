@@ -278,6 +278,7 @@ signal(Zone z) =>
     Mark m = findMark(not buy, bar_index)
     label.set_color(m.id, buy ? color.new(#089981, 0) : color.new(#F23645, 0))
     label.set_textcolor(m.id, color.white)
+    alert(txt + " · " + syminfo.ticker + " · " + timeframe.period + lvls, alert.freq_once_per_bar_close)
 
 // أصل الحركة: أبعد نقطة منذ القمة/القاع المكسور، وآخر شمعة معاكسة عندها
 originZone(int dir, int fromBar) =>

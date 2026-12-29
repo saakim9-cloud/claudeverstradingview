@@ -1,0 +1,241 @@
+//@version=5
+// Smart Money Concepts : prix et volume uniquement.
+// Aucune moyenne mobile, aucun VWAP, aucun ATR (l'ATR est une moyenne mobile du range).
+// Les références "normales" de volume et de range sont des MÉDIANES.
+// Tout est calculé à la clôture de la bougie : un signal affiché ne disparaît pas.
+indicator("SMC Prix + Volume", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500, max_bars_back=1000)
+
+// ─── PARAMÈTRES ───────────────────────────────────────────────────────────────
+swingLen   = input.int(5, "Longueur des swings", minval=2, group="Structure", tooltip="Bougies de chaque côté d'un sommet/creux. Plus grand = structure plus majeure, moins de signaux.")
+
+volLen     = input.int(20, "Période de référence (médiane)", minval=5, group="Volume")
+volMult    = input.float(1.5, "Volume de cassure ≥ x fois la médiane", minval=1.0, step=0.1, group="Volume")
+
+zoneMode   = input.string("OB + FVG", "Zone exigée pour un signal", options=["OB + FVG", "OB ou FVG"], group="Zones", tooltip="FVG inclut les Breakaway Gaps. 'OB + FVG' : l'impulsion doit partir d'un Order Block ET laisser un déséquilibre non comblé.")
+minGap     = input.float(0.25, "Taille min. d'un FVG (x range médian)", minval=0.0, step=0.05, group="Zones")
+maxZones   = input.int(30, "Zones actives suivies (max)", minval=5, maxval=100, group="Zones")
+
+needSweep  = input.bool(false, "Exiger un sweep avant le signal", group="Liquidité")
+sweepBars  = input.int(20, "Validité du sweep (bougies)", minval=1, group="Liquidité")
+
+showStruct = input.bool(true, "BOS / CHoCH", group="Affichage")
+showOB     = input.bool(true, "Order Blocks", group="Affichage")
+showFVG    = input.bool(true, "Fair Value Gaps", group="Affichage")
+showBAG    = input.bool(true, "Breakaway Gaps", group="Affichage")
+showSweep  = input.bool(true, "Sweeps de liquidité", group="Affichage")
+bullCol    = input.color(#089981, "Haussier", group="Affichage")
+bearCol    = input.color(#f23645, "Baissier", group="Affichage")
+bagCol     = input.color(#ff9800, "Breakaway Gap", group="Affichage")
+
+// ─── TYPES ────────────────────────────────────────────────────────────────────
+type Zone
+    box    bx
+    string kind   // "OB", "FVG" ou "BAG"
+    int    dir    // 1 haussier, -1 baissier
+    int    born   // bougie d'origine
+    float  top
+    float  bot
+
+type Level
+    float price
+    int   bar
+
+var zones      = array.new<Zone>()
+var highLevels = array.new<Level>()
+var lowLevels  = array.new<Level>()
+
+// ─── FONCTIONS ────────────────────────────────────────────────────────────────
+addZone(string kind, int dir, int born, float top, float bot) =>
+    bool  visible = kind == "OB" ? showOB : kind == "FVG" ? showFVG : showBAG
+    color col     = kind == "BAG" ? bagCol : dir == 1 ? bullCol : bearCol
+    int   transp  = kind == "FVG" ? 88 : 78
+    box   bx      = na
+    if visible
+        bx := box.new(born, top, bar_index, bot, border_color=color.new(col, 40), bgcolor=color.new(col, transp), text=kind, text_size=size.tiny, text_color=col, text_halign=text.align_right)
+    array.push(zones, Zone.new(bx, kind, dir, born, top, bot))
+    if array.size(zones) > maxZones
+        Zone old = array.shift(zones)
+        box.delete(old.bx)
+
+// Un même OB peut servir à deux cassures successives : ne le dessiner qu'une fois.
+hasOB(int dir, int born) =>
+    bool found = false
+    for z in zones
+        if z.kind == "OB" and z.dir == dir and z.born == born
+            found := true
+    found
+
+// Déséquilibre non comblé laissé par l'impulsion en cours ?
+hasImbalance(int dir, int fromBar) =>
+    bool found = false
+    for z in zones
+        if z.kind != "OB" and z.dir == dir and z.born >= fromBar
+            found := true
+    found
+
+// Origine de l'impulsion : extrême opposé atteint depuis le swing cassé.
+// OB = dernière bougie de couleur opposée à cet extrême ou juste avant.
+// Retourne [décalage de l'origine, décalage de l'OB ou na].
+findOrigin(int dir, int swingBar) =>
+    int maxOff = math.min(bar_index - swingBar, 400)
+    int orig   = 0
+    for i = 0 to maxOff
+        if dir == 1 ? low[i] < low[orig] : high[i] > high[orig]
+            orig := i
+    int ob = na
+    for k = math.max(orig, 1) to math.min(orig + 10, bar_index)
+        if dir == 1 ? close[k] < open[k] : close[k] > open[k]
+            ob := k
+            break
+    [orig, ob]
+
+drawBreak(int dir, int swingBar, float price, bool isChoch, bool volOk) =>
+    if showStruct
+        color  col = dir == 1 ? bullCol : bearCol
+        string txt = (isChoch ? "CHoCH" : "BOS") + (volOk ? " +V" : "")
+        line.new(swingBar, price, bar_index, price, color=col, style=volOk ? line.style_solid : line.style_dotted, width=isChoch ? 2 : 1)
+        label.new(math.round((swingBar + bar_index) / 2), price, txt, style=dir == 1 ? label.style_label_down : label.style_label_up, color=color.new(color.white, 100), textcolor=col, size=size.small)
+
+// Sweep : la mèche dépasse le niveau, la clôture revient de l'autre côté.
+// Un niveau franchi en clôture est retiré (cassure, pas sweep).
+checkSweeps(array<Level> levels, int side) =>
+    bool swept = false
+    if array.size(levels) > 0
+        for i = array.size(levels) - 1 to 0
+            Level lv      = array.get(levels, i)
+            bool  pierced = side == 1 ? high > lv.price : low < lv.price
+            bool  closed  = side == 1 ? close > lv.price : close < lv.price
+            if pierced
+                if not closed
+                    swept := true
+                    if showSweep
+                        line.new(lv.bar, lv.price, bar_index, lv.price, color=side == 1 ? bearCol : bullCol, style=line.style_dashed)
+                array.remove(levels, i)
+    if swept and showSweep
+        label.new(bar_index, side == 1 ? high : low, "Sweep", style=side == 1 ? label.style_label_down : label.style_label_up, color=color.new(color.white, 100), textcolor=side == 1 ? bearCol : bullCol, size=size.small)
+    swept
+
+addLevel(array<Level> levels, float price, int bar) =>
+    array.push(levels, Level.new(price, bar))
+    if array.size(levels) > 20
+        array.shift(levels)
+
+// ─── VOLUME ET RANGE DE RÉFÉRENCE (bougies précédentes uniquement) ────────────
+medVol   = ta.median(volume, volLen)[1]
+medRange = ta.median(high - low, volLen)[1]
+volOk    = medVol > 0 and volume >= volMult * medVol
+
+totalVol = ta.cum(nz(volume))
+if barstate.islast and totalVol == 0
+    runtime.error("Ce symbole ne fournit pas de volume : choisis un autre flux de données.")
+
+// ─── 1. STRUCTURE : BOS / CHoCH ───────────────────────────────────────────────
+ph = ta.pivothigh(swingLen, swingLen)
+pl = ta.pivotlow(swingLen, swingLen)
+
+var float shPrice = na
+var int   shBar   = na
+var float slPrice = na
+var int   slBar   = na
+var int   trend   = 0
+
+done      = barstate.isconfirmed
+upBreak   = done and not na(shPrice) and close > shPrice
+dnBreak   = done and not na(slPrice) and close < slPrice
+upChoch   = upBreak and trend == -1
+dnChoch   = dnBreak and trend == 1
+
+// ─── 2. VIE DES ZONES ─────────────────────────────────────────────────────────
+// FVG/BAG : supprimé une fois comblé. OB : supprimé si une clôture le traverse.
+if done and array.size(zones) > 0
+    for i = array.size(zones) - 1 to 0
+        Zone z    = array.get(zones, i)
+        bool dead = z.kind == "OB" ? (z.dir == 1 ? close < z.bot : close > z.top) : (z.dir == 1 ? low <= z.bot : high >= z.top)
+        if dead
+            box.delete(z.bx)
+            array.remove(zones, i)
+        else
+            box.set_right(z.bx, bar_index)
+
+// ─── 3. FVG ET BREAKAWAY GAPS ─────────────────────────────────────────────────
+// Breakaway Gap = vide laissé PAR la bougie qui casse la structure :
+//   a) gap franc entre la bougie précédente et la bougie de cassure, ou
+//   b) FVG dont la bougie centrale est la bougie de cassure (connu 1 bougie après).
+bullFvg = low > high[2] and low - high[2] >= minGap * medRange
+bearFvg = high < low[2] and low[2] - high >= minGap * medRange
+upGap   = upBreak and low > high[1] and low - high[1] >= minGap * medRange
+dnGap   = dnBreak and high < low[1] and low[1] - high >= minGap * medRange
+
+if done
+    if upGap
+        addZone("BAG", 1, bar_index, low, high[1])
+    else if bullFvg and not upGap[1]
+        addZone(upBreak[1] ? "BAG" : "FVG", 1, bar_index - 1, low, high[2])
+    if dnGap
+        addZone("BAG", -1, bar_index, low[1], high)
+    else if bearFvg and not dnGap[1]
+        addZone(dnBreak[1] ? "BAG" : "FVG", -1, bar_index - 1, low[2], high)
+
+// ─── 4. SWEEPS DE LIQUIDITÉ ───────────────────────────────────────────────────
+var int lastHighSweep = na
+var int lastLowSweep  = na
+bool highSwept = false
+bool lowSwept  = false
+if done
+    highSwept := checkSweeps(highLevels, 1)
+    lowSwept  := checkSweeps(lowLevels, -1)
+    if highSwept
+        lastHighSweep := bar_index
+    if lowSwept
+        lastLowSweep := bar_index
+
+// ─── 5. CASSURE + ORDER BLOCK + VALIDATION DU SIGNAL ──────────────────────────
+bool buySignal  = false
+bool sellSignal = false
+
+if upBreak
+    [orig, ob] = findOrigin(1, shBar)
+    bool obOk    = not na(ob)
+    bool imbOk   = hasImbalance(1, bar_index - orig)
+    bool zoneOk  = zoneMode == "OB + FVG" ? obOk and imbOk : obOk or imbOk
+    bool sweepOk = not needSweep or (not na(lastLowSweep) and bar_index - lastLowSweep <= sweepBars)
+    if obOk
+        if not hasOB(1, bar_index - ob)
+            addZone("OB", 1, bar_index - ob, high[ob], low[ob])
+    drawBreak(1, shBar, shPrice, upChoch, volOk)
+    buySignal := volOk and zoneOk and sweepOk
+    trend     := 1
+    shPrice   := na
+
+if dnBreak
+    [orig, ob] = findOrigin(-1, slBar)
+    bool obOk    = not na(ob)
+    bool imbOk   = hasImbalance(-1, bar_index - orig)
+    bool zoneOk  = zoneMode == "OB + FVG" ? obOk and imbOk : obOk or imbOk
+    bool sweepOk = not needSweep or (not na(lastHighSweep) and bar_index - lastHighSweep <= sweepBars)
+    if obOk
+        if not hasOB(-1, bar_index - ob)
+            addZone("OB", -1, bar_index - ob, high[ob], low[ob])
+    drawBreak(-1, slBar, slPrice, dnChoch, volOk)
+    sellSignal := volOk and zoneOk and sweepOk
+    trend      := -1
+    slPrice    := na
+
+// Nouveaux swings : enregistrés après le test de cassure de la bougie courante.
+if done and not na(ph)
+    shPrice := ph
+    shBar   := bar_index - swingLen
+    addLevel(highLevels, ph, bar_index - swingLen)
+if done and not na(pl)
+    slPrice := pl
+    slBar   := bar_index - swingLen
+    addLevel(lowLevels, pl, bar_index - swingLen)
+
+// ─── SIGNAUX ET ALERTES ───────────────────────────────────────────────────────
+plotshape(buySignal,  title="Achat", style=shape.labelup,   location=location.belowbar, color=bullCol, textcolor=color.white, text="ACHAT", size=size.normal)
+plotshape(sellSignal, title="Vente", style=shape.labeldown, location=location.abovebar, color=bearCol, textcolor=color.white, text="VENTE", size=size.normal)
+
+alertcondition(buySignal,  title="Signal ACHAT",  message="SMC ACHAT {{ticker}} {{interval}} à {{close}}")
+alertcondition(sellSignal, title="Signal VENTE",  message="SMC VENTE {{ticker}} {{interval}} à {{close}}")
+alertcondition(highSwept,  title="Sweep au-dessus d'un sommet", message="Sweep haut {{ticker}} {{interval}} à {{close}}")
+alertcondition(lowSwept,   title="Sweep sous un creux",         message="Sweep bas {{ticker}} {{interval}} à {{close}}")

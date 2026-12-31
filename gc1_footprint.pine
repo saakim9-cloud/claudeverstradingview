@@ -1,0 +1,166 @@
+//@version=6
+indicator("GC1 Footprint : delta, POC, zones empilées", shorttitle="GC1 Footprint", overlay=true, max_boxes_count=60, max_labels_count=200)
+
+// À utiliser sur COMEX:GC1! (ou MGC1!), en M5 ou M15. Abonnement TradingView Premium ou Ultimate obligatoire.
+//
+// 1. Zone : au moins 3 déséquilibres du même côté sur des niveaux de prix qui se suivent.
+// 2. BUY : une bougie revient dans une zone acheteuse, clôture au-dessus, haussière, avec un delta positif.
+//    SELL : l'inverse sur une zone vendeuse.
+// 3. Une zone donne un seul signal. Elle disparaît si une bougie clôture de l'autre côté.
+// Tout est calculé à la clôture de la bougie : un signal affiché ne disparaît pas.
+// Outil d'observation : la rentabilité de ces signaux n'a pas été testée sur GC1!.
+
+// ─── PARAMÈTRES ───────────────────────────────────────────────────────────────
+const string G1 = "Footprint"
+int   ticksRow = input.int(5, "Taille d'une ligne (ticks)", minval=1, group=G1, tooltip="Sur GC1!, 1 tick = 0,10 $. 5 ticks = lignes de 0,50 $.")
+float imbPct   = input.float(300, "Déséquilibre minimum (%)", minval=100, step=50, group=G1, tooltip="300 % = un côté pèse 3 fois l'autre, en comparant en diagonale.")
+float vaPct    = input.float(70, "Zone de valeur (%)", minval=1, maxval=100, group=G1)
+int   stackMin = input.int(3, "Déséquilibres empilés minimum", minval=2, group=G1)
+float minRow   = input.float(10, "Volume minimum d'une ligne (% du POC)", minval=0, maxval=100, group=G1, tooltip="Ignore les déséquilibres sur des lignes presque vides.")
+
+const string G2 = "Zones et signaux"
+int maxAge   = input.int(60, "Durée de vie d'une zone (bougies)", minval=1, group=G2)
+int maxZones = input.int(6, "Nombre max de zones actives", minval=1, maxval=20, group=G2)
+
+const string G3 = "Affichage"
+bool showPoc   = input.bool(true, "POC de chaque bougie", group=G3)
+bool showVa    = input.bool(false, "VAH et VAL de chaque bougie", group=G3)
+bool showDelta = input.bool(false, "Delta sous chaque bougie", group=G3)
+bool showTable = input.bool(true, "Tableau", group=G3)
+
+// ─── FOOTPRINT ────────────────────────────────────────────────────────────────
+footprint fp = request.footprint(ticksRow, vaPct, imbPct)
+bool hasFp = not na(fp)
+
+float delta  = na
+float buyVol = na
+float selVol = na
+float poc    = na
+float vah    = na
+float val    = na
+float pocVol = na
+
+if hasFp
+    delta  := fp.delta()
+    buyVol := fp.buy_volume()
+    selVol := fp.sell_volume()
+    volume_row pocRow = fp.poc()
+    volume_row vahRow = fp.vah()
+    volume_row valRow = fp.val()
+    poc    := (pocRow.up_price() + pocRow.down_price()) / 2
+    pocVol := pocRow.total_volume()
+    vah    := vahRow.up_price()
+    val    := valRow.down_price()
+
+// ─── ZONES ET SIGNAUX (bougies clôturées seulement) ───────────────────────────
+type Zone
+    box   area
+    float top
+    float bottom
+    int   side   // 1 : acheteuse, -1 : vendeuse
+    int   born
+
+var array<Zone> zones = array.new<Zone>()
+
+addZone(int side, float top, float bottom) =>
+    color col = side == 1 ? color.teal : color.maroon
+    box area = box.new(bar_index, top, bar_index + 1, bottom, border_color=color.new(col, 60), bgcolor=color.new(col, 85))
+    zones.push(Zone.new(area, top, bottom, side, bar_index))
+    if zones.size() > maxZones
+        Zone old = zones.shift()
+        old.area.delete()
+
+bool  buySig  = false
+bool  sellSig = false
+bool  newZone = false
+float sigTop  = na
+float sigBot  = na
+
+if barstate.isconfirmed
+    // Zones déjà présentes : invalidation, puis retest
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+            bool broken = z.side == 1 ? close < z.bottom : close > z.top
+            if broken or bar_index - z.born > maxAge
+                z.area.delete()
+                zones.remove(i)
+            else
+                z.area.set_right(bar_index)
+                bool buyHit  = z.side == 1 and low <= z.top and close > z.top and close > open and hasFp and delta > 0
+                bool sellHit = z.side == -1 and high >= z.bottom and close < z.bottom and close < open and hasFp and delta < 0
+                if buyHit or sellHit
+                    buySig  := buySig or buyHit
+                    sellSig := sellSig or sellHit
+                    sigTop  := z.top
+                    sigBot  := z.bottom
+                    zones.remove(i)   // la box reste affichée, figée au signal
+
+    // Nouvelles zones : lignes consécutives en déséquilibre, du bas vers le haut
+    if hasFp
+        int   buyRun  = 0
+        int   sellRun = 0
+        float buyBot  = na
+        float buyTop  = na
+        float sellBot = na
+        float sellTop = na
+        for r in fp.rows()
+            bool enough  = r.total_volume() >= pocVol * minRow / 100
+            bool buyImb  = enough and r.has_buy_imbalance()
+            bool sellImb = enough and r.has_sell_imbalance()
+            if buyImb
+                buyBot := buyRun == 0 ? r.down_price() : buyBot
+                buyTop := r.up_price()
+                buyRun += 1
+            else
+                if buyRun >= stackMin
+                    addZone(1, buyTop, buyBot)
+                    newZone := true
+                buyRun := 0
+            if sellImb
+                sellBot := sellRun == 0 ? r.down_price() : sellBot
+                sellTop := r.up_price()
+                sellRun += 1
+            else
+                if sellRun >= stackMin
+                    addZone(-1, sellTop, sellBot)
+                    newZone := true
+                sellRun := 0
+        if buyRun >= stackMin
+            addZone(1, buyTop, buyBot)
+            newZone := true
+        if sellRun >= stackMin
+            addZone(-1, sellTop, sellBot)
+            newZone := true
+
+// ─── VISUELS ──────────────────────────────────────────────────────────────────
+plot(showPoc ? poc : na, "POC", color.new(color.blue, 0), 3, plot.style_circles)
+plot(showVa ? vah : na, "VAH", color.new(color.gray, 30), 1, plot.style_circles)
+plot(showVa ? val : na, "VAL", color.new(color.gray, 30), 1, plot.style_circles)
+plotshape(buySig,  "BUY",  shape.labelup,   location.belowbar, color.new(color.green, 0), text="BUY",  textcolor=color.white, size=size.small)
+plotshape(sellSig, "SELL", shape.labeldown, location.abovebar, color.new(color.red, 0),   text="SELL", textcolor=color.white, size=size.small)
+
+if showDelta and hasFp and barstate.isconfirmed
+    label.new(bar_index, low, str.tostring(delta, format.volume), yloc=yloc.belowbar, style=label.style_none, textcolor=delta >= 0 ? color.teal : color.red, size=size.tiny)
+
+var table info = table.new(position.top_right, 2, 5, bgcolor=color.new(color.black, 75))
+
+row(int r, string name, string txt, color col) =>
+    info.cell(0, r, name, text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+    info.cell(1, r, txt, text_color=col, text_size=size.small, text_halign=text.align_right)
+
+if barstate.islast and showTable
+    bool isFut = syminfo.type == "futures"
+    row(0, "Marché", isFut ? syminfo.ticker : syminfo.ticker + " : utiliser GC1!", isFut ? color.white : color.red)
+    row(1, "Delta", hasFp ? str.tostring(delta, format.volume) : "Pas de footprint", not hasFp ? color.silver : delta >= 0 ? color.green : color.red)
+    row(2, "Achats / ventes", hasFp ? str.tostring(buyVol, format.volume) + " / " + str.tostring(selVol, format.volume) : "—", color.white)
+    row(3, "POC", hasFp ? str.tostring(poc, format.mintick) : "—", color.white)
+    row(4, "Zones actives", str.tostring(zones.size()), color.white)
+
+// ─── ALERTES (à la clôture) ───────────────────────────────────────────────────
+alertcondition(buySig,  "BUY footprint",  "GC1 footprint : BUY, retest d'une zone acheteuse")
+alertcondition(sellSig, "SELL footprint", "GC1 footprint : SELL, retest d'une zone vendeuse")
+alertcondition(newZone, "Nouvelle zone",  "GC1 footprint : nouvelle zone de déséquilibres empilés")
+
+if buySig or sellSig
+    alert(syminfo.ticker + (buySig ? " BUY" : " SELL") + " | clôture " + str.tostring(close, format.mintick) + " | zone " + str.tostring(sigBot, format.mintick) + " - " + str.tostring(sigTop, format.mintick) + " | delta " + str.tostring(delta, format.volume), alert.freq_once_per_bar_close)

@@ -1,0 +1,243 @@
+//@version=6
+indicator("XAU NY M5 Confirmed Breakout + Retest", shorttitle="XAU NY M5 BR", overlay=true, max_boxes_count=100, max_labels_count=100)
+
+// RAPPEL : 14h30 à Lyon = 08h30 à New York. L'heure est ancrée sur New York : le changement d'heure est géré.
+// La Bourse de New York (NYSE) ouvre à 09h30 NY = 15h30 à Lyon : réglable ci-dessous.
+//
+// Séquence : range M15 -> bougie M5 clôturée ENTIÈREMENT hors du range (RVOL OK) -> retest M1 qui reste
+// hors du range -> signal à la clôture M5. Tout est évalué sur bougie clôturée : aucun repaint des signaux.
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+const string G1 = "Session New York"
+int openHour   = input.int(8,  "Ouverture NY : heure (heure de New York)", minval=0, maxval=23, group=G1, tooltip="8h30 NY = 14h30 Lyon. Mettre 9h30 pour l'ouverture de la Bourse (15h30 Lyon).")
+int openMinute = input.int(30, "Ouverture NY : minute", options=[0, 15, 30, 45], group=G1)
+int windowMin  = input.int(180, "Durée de recherche après l'ouverture (minutes)", minval=30, maxval=480, step=15, group=G1)
+
+const string G2 = "Retest"
+float retestTol = input.float(1.0, "Distance max du retest (x ATR M5)", minval=0.05, step=0.05, group=G2, tooltip="Une bougie M1 doit revenir à cette distance du bord, sans toucher le range.")
+int   maxWait   = input.int(12, "Attente max du retest (bougies M5)", minval=1, group=G2)
+
+const string G3 = "Filtres"
+string emaTf   = input.timeframe("60", "EMA50 : unité de temps", group=G3)
+float  rvolMin = input.float(1.5, "RVOL minimum de la bougie de cassure", minval=0.1, step=0.1, group=G3)
+int    rvolLen = input.int(10, "RVOL : nombre de séances comparées", minval=5, maxval=30, group=G3, tooltip="Volume comparé à la moyenne du MÊME horaire sur les séances précédentes.")
+string dxySym  = input.symbol("TVC:DXY", "Symbole DXY", group=G3)
+string dxyTf   = input.timeframe("15", "DXY : unité de temps", group=G3)
+int    dxyLen  = input.int(20, "DXY : EMA", minval=2, group=G3, tooltip="DXY au-dessus de son EMA = haussier = BUY bloqué.")
+bool   dxySell = input.bool(false, "Exiger aussi un DXY haussier pour SELL", group=G3)
+
+const string G4 = "Affichage"
+bool showFvg   = input.bool(true, "FVG (information seulement)", group=G4)
+bool showOb    = input.bool(true, "Order Blocks (information seulement)", group=G4)
+int  maxZones  = input.int(2, "Nombre max de FVG et d'OB", minval=1, maxval=10, group=G4)
+bool showBreak = input.bool(true, "Marquer les cassures en attente de retest", group=G4)
+bool showTable = input.bool(true, "Tableau d'état", group=G4)
+
+const string G5 = "Mode replay"
+bool replayOn  = input.bool(false, "Afficher une seule journée", group=G5, tooltip="Masque tous les autres jours et coupe les alertes. Compatible avec le Replay de TradingView.")
+int  replayDay = input.time(timestamp("2026-12-30T12:00:00+00:00"), "Journée", group=G5)
+
+if not (timeframe.isminutes and timeframe.multiplier == 5)
+    runtime.error("Cet indicateur fonctionne uniquement sur un graphique M5.")
+
+// ─── TEMPS ────────────────────────────────────────────────────────────────────
+const string NY   = "America/New_York"
+const string LYON = "Europe/Paris"
+int anchor   = timestamp(NY, year(time, NY), month(time, NY), dayofmonth(time, NY), openHour, openMinute)
+int rangeEnd = anchor + 15 * 60000
+int winEnd   = anchor + windowMin * 60000
+bool inRange = time >= anchor and time < rangeEnd
+bool inWin   = time >= rangeEnd and time < winEnd
+bool visible = not replayOn or (year(time, NY) == year(replayDay, LYON) and month(time, NY) == month(replayDay, LYON) and dayofmonth(time, NY) == dayofmonth(replayDay, LYON))
+
+// ─── DONNÉES (HTF : uniquement la dernière bougie clôturée) ───────────────────
+float atr = ta.atr(14)
+float emaHtf = request.security(syminfo.tickerid, emaTf, ta.ema(close, 50)[1], lookahead=barmerge.lookahead_on)
+[dxyClose, dxyEma] = request.security(dxySym, dxyTf, [close[1], ta.ema(close, dxyLen)[1]], lookahead=barmerge.lookahead_on, ignore_invalid_symbol=true)
+[m1Open, m1High, m1Low, m1Close] = request.security_lower_tf(syminfo.tickerid, "1", [open, high, low, close])
+
+// RVOL au même horaire
+type Slot
+    array<float> vols
+
+var map<int, Slot> slots = map.new<int, Slot>()
+float rvol = na
+if time >= anchor and time < winEnd
+    int key = int((time - anchor) / 60000)
+    Slot s = slots.get(key)
+    if not na(s)
+        if s.vols.size() >= 5
+            rvol := volume / s.vols.avg()
+    if barstate.isconfirmed
+        if na(s)
+            s := Slot.new(array.new<float>())
+            slots.put(key, s)
+        s.vols.push(nz(volume))
+        if s.vols.size() > rvolLen
+            s.vols.shift()
+
+// Sans donnée, un filtre bloque.
+bool dxyKnown = not na(dxyClose) and not na(dxyEma)
+bool dxyUp    = dxyKnown and dxyClose > dxyEma
+bool emaLong  = not na(emaHtf) and close > emaHtf
+bool emaShort = not na(emaHtf) and close < emaHtf
+bool longOk   = emaLong and dxyKnown and not dxyUp
+bool shortOk  = emaShort and (not dxySell or dxyUp)
+
+// ─── MOTEUR (bougies M5 clôturées seulement) ──────────────────────────────────
+var int   day       = na
+var float rHigh     = na
+var float rLow      = na
+var int   rCount    = 0
+var int   dir       = 0      // 1 : cassure haute en attente de retest, -1 : cassure basse
+var int   armBar    = na
+var float armRvol   = na
+var bool  doneLong  = false
+var bool  doneShort = false
+
+bool breakUp   = false
+bool breakDown = false
+bool buySig    = false
+bool sellSig   = false
+bool rangeSet  = false
+
+if barstate.isconfirmed
+    if na(day) or day != anchor
+        day       := anchor
+        rHigh     := na
+        rLow      := na
+        rCount    := 0
+        dir       := 0
+        armRvol   := na
+        doneLong  := false
+        doneShort := false
+
+    // 1) High/low de la première bougie M15 = ses trois bougies M5
+    if inRange
+        rHigh  := na(rHigh) ? high : math.max(rHigh, high)
+        rLow   := na(rLow) ? low : math.min(rLow, low)
+        rCount += 1
+        if rCount == 3
+            rangeSet := true
+            if visible
+                box.new(anchor, rHigh, winEnd, rLow, xloc=xloc.bar_time, border_color=color.new(color.blue, 45), bgcolor=color.new(color.blue, 93))
+
+    if inWin and rCount == 3
+        bool above = low > rHigh
+        bool below = high < rLow
+
+        // Retour dans le range (mèche comprise) ou attente trop longue : cassure annulée
+        if (dir == 1 and not above) or (dir == -1 and not below)
+            dir := 0
+        if dir != 0 and bar_index - armBar > maxWait
+            dir := 0
+
+        if dir == 0
+            // 2) Bougie M5 entièrement hors du range, avec RVOL suffisant
+            bool volOk = not na(rvol) and rvol >= rvolMin
+            if volOk and ((above and not doneLong) or (below and not doneShort))
+                dir       := above ? 1 : -1
+                armBar    := bar_index
+                armRvol   := rvol
+                breakUp   := above
+                breakDown := below
+        else if m1Close.size() > 0
+            // 3) Retest M1 proche du bord, hors range, clôturé dans le sens de la cassure
+            float tol = retestTol * atr
+            bool retest = false
+            for i = 0 to m1Close.size() - 1
+                if dir == 1 and m1Low.get(i) > rHigh and m1Low.get(i) <= rHigh + tol and m1Close.get(i) > m1Open.get(i)
+                    retest := true
+                if dir == -1 and m1High.get(i) < rLow and m1High.get(i) >= rLow - tol and m1Close.get(i) < m1Open.get(i)
+                    retest := true
+            // 4) Filtres EMA50 HTF et DXY à la clôture du retest
+            if retest and dir == 1 and longOk
+                buySig   := true
+                doneLong := true
+                dir      := 0
+            else if retest and dir == -1 and shortOk
+                sellSig   := true
+                doneShort := true
+                dir       := 0
+
+// ─── FVG / OB : information seulement ─────────────────────────────────────────
+type Zone
+    box area
+    int side
+
+var array<Zone> fvgs = array.new<Zone>()
+var array<Zone> obs  = array.new<Zone>()
+
+// Une zone est supprimée dès qu'une clôture la traverse
+updateZones(array<Zone> zones) =>
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+            z.area.set_right(bar_index + 1)
+            if (z.side == 1 and close < z.area.get_bottom()) or (z.side == -1 and close > z.area.get_top())
+                z.area.delete()
+                zones.remove(i)
+
+addZone(array<Zone> zones, int side, int left, float top, float bottom, color col, string txt) =>
+    box area = box.new(left, top, bar_index + 1, bottom, border_color=color.new(col, 70), bgcolor=color.new(col, 90), text=txt, text_size=size.tiny, text_color=color.new(col, 30), text_halign=text.align_right)
+    zones.push(Zone.new(area, side))
+    if zones.size() > maxZones
+        Zone old = zones.shift()
+        old.area.delete()
+
+if barstate.isconfirmed and visible
+    if time >= winEnd or time < anchor
+        while fvgs.size() > 0
+            Zone f = fvgs.pop()
+            f.area.delete()
+        while obs.size() > 0
+            Zone o = obs.pop()
+            o.area.delete()
+    else
+        updateZones(fvgs)
+        updateZones(obs)
+        bool bullFvg = low > high[2] and low - high[2] >= 0.25 * atr
+        bool bearFvg = high < low[2] and low[2] - high >= 0.25 * atr
+        if bullFvg or bearFvg
+            int side = bullFvg ? 1 : -1
+            color zoneCol = bullFvg ? color.teal : color.maroon
+            if showFvg
+                addZone(fvgs, side, bar_index - 2, bullFvg ? low : low[2], bullFvg ? high[2] : high, zoneCol, "FVG")
+            if showOb
+                // Dernière bougie opposée avant l'impulsion
+                for k = 2 to 6
+                    if bullFvg ? close[k] < open[k] : close[k] > open[k]
+                        addZone(obs, side, bar_index - k, high[k], low[k], color.gray, "OB")
+                        break
+
+// ─── VISUELS ──────────────────────────────────────────────────────────────────
+plotshape(buySig and visible,  "BUY",  shape.labelup,   location.belowbar, color.new(color.green, 0), text="BUY",  textcolor=color.white, size=size.small)
+plotshape(sellSig and visible, "SELL", shape.labeldown, location.abovebar, color.new(color.red, 0),   text="SELL", textcolor=color.white, size=size.small)
+plotshape(showBreak and breakUp and visible,   "Cassure haute", shape.triangleup,   location.belowbar, color.new(color.green, 50), size=size.tiny)
+plotshape(showBreak and breakDown and visible, "Cassure basse", shape.triangledown, location.abovebar, color.new(color.red, 50),   size=size.tiny)
+plot(emaHtf, "EMA50 HTF", color.new(color.orange, 40), 1)
+
+var table info = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 75))
+
+row(int r, string name, string val, color col) =>
+    info.cell(0, r, name, text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+    info.cell(1, r, val, text_color=col, text_size=size.small, text_halign=text.align_right)
+
+if barstate.islast and showTable
+    string state = rCount < 3 ? "Attente du range" : dir == 1 ? "Cassure haute : attente retest" : dir == -1 ? "Cassure basse : attente retest" : time >= winEnd ? "Séance terminée" : doneLong or doneShort ? "Signal donné" : "Attente cassure"
+    row(0, "Ouverture NY", str.format_time(anchor, "HH:mm", LYON) + " Lyon", color.white)
+    row(1, "Range M15", rCount == 3 ? str.tostring(rLow, format.mintick) + " / " + str.tostring(rHigh, format.mintick) : "—", color.white)
+    row(2, "État", state, color.white)
+    row(3, "EMA50 HTF", emaLong ? "BUY" : emaShort ? "SELL" : "Pas de donnée", emaLong ? color.green : emaShort ? color.red : color.silver)
+    row(4, "RVOL cassure", na(armRvol) ? "—" : str.tostring(armRvol, "#.##"), color.white)
+    row(5, "DXY", not dxyKnown ? "Pas de donnée : BUY bloqué" : dxyUp ? "Haussier : BUY bloqué" : "Baissier : BUY autorisé", dxyKnown and not dxyUp ? color.green : color.red)
+
+// ─── ALERTES (à la clôture M5) ────────────────────────────────────────────────
+bool live = not replayOn
+alertcondition(buySig and live,  "BUY confirmé",  "XAU NY : BUY confirmé (cassure + retest M1)")
+alertcondition(sellSig and live, "SELL confirmé", "XAU NY : SELL confirmé (cassure + retest M1)")
+alertcondition((breakUp or breakDown) and live, "Cassure M5, attendre le retest", "XAU NY : cassure M5 confirmée, attendre le retest")
+alertcondition(rangeSet and live, "Range M15 prêt", "XAU NY : range M15 d'ouverture prêt")
+
+if live and (buySig or sellSig)
+    alert("XAU NY " + (buySig ? "BUY" : "SELL") + " | clôture " + str.tostring(close, format.mintick) + " | range " + str.tostring(rLow, format.mintick) + " - " + str.tostring(rHigh, format.mintick), alert.freq_once_per_bar_close)

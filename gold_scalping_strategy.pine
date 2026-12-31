@@ -20,6 +20,9 @@ atr_sl_mult  = input.float(1.0, "Stop Loss ATR Multiplier",  step=0.1, group="Ri
 atr_tp_mult  = input.float(2.0, "Take Profit ATR Multiplier", step=0.1, group="Risk Management")
 bb_len       = input.int(20, "BB Length",       group="Bollinger Bands")
 bb_mult      = input.float(2.0, "BB StdDev",   step=0.1, group="Bollinger Bands")
+use_delta    = input.bool(true, "Use Delta Filter", group="Delta Filter", tooltip="Long only if delta > 0, short only if delta < 0. Bars without intrabar data are rejected.")
+delta_sym    = input.symbol("", "Volume Source (empty = chart)", group="Delta Filter", tooltip="For spot gold, COMEX:GC1! gives real exchange volume, but it is delayed in real time without a COMEX data subscription.")
+delta_tf     = input.timeframe("1", "Intrabar Timeframe", group="Delta Filter", tooltip="Must be lower than the chart timeframe.")
 
 // ─── SESSION FILTER (London + New York) ───────────────────────────────────────
 london_session   = time(timeframe.period, "0800-1200", "GMT+0")
@@ -34,6 +37,16 @@ atr      = ta.atr(atr_len)
 
 [bb_mid, bb_upper, bb_lower] = ta.bb(close, bb_len, bb_mult)
 
+// ─── DELTA (approximation: intrabar volume signed by candle direction) ────────
+signed_volume() => close > open ? nz(volume) : close < open ? -nz(volume) : 0.0
+
+string delta_ticker = delta_sym == "" ? syminfo.tickerid : delta_sym
+float[] intrabar_delta = request.security_lower_tf(delta_ticker, delta_tf, signed_volume(), ignore_invalid_symbol=true, ignore_invalid_timeframe=true)
+float delta = array.size(intrabar_delta) > 0 ? array.sum(intrabar_delta) : na
+
+delta_ok_long  = not use_delta or delta > 0
+delta_ok_short = not use_delta or delta < 0
+
 // ─── CONDITIONS ───────────────────────────────────────────────────────────────
 ema_bull = ema_fast > ema_slow
 ema_bear = ema_fast < ema_slow
@@ -46,8 +59,8 @@ rsi_neutral = rsi > rsi_os and rsi < rsi_ob
 price_above_bb_mid = close > bb_mid
 price_below_bb_mid = close < bb_mid
 
-long_condition  = ema_cross_up   and rsi_neutral and price_above_bb_mid and in_session
-short_condition = ema_cross_down and rsi_neutral and price_below_bb_mid and in_session
+long_condition  = ema_cross_up   and rsi_neutral and price_above_bb_mid and in_session and delta_ok_long
+short_condition = ema_cross_down and rsi_neutral and price_below_bb_mid and in_session and delta_ok_short
 
 // ─── STRATEGY ENTRIES & EXITS ─────────────────────────────────────────────────
 if long_condition
@@ -82,7 +95,7 @@ plotshape(short_condition, title="SELL Signal", style=shape.labeldown,
 bgcolor(in_session ? color.new(color.yellow, 93) : na, title="Trading Session")
 
 // ─── INFO TABLE ───────────────────────────────────────────────────────────────
-var table info = table.new(position.top_right, 2, 6,
+var table info = table.new(position.top_right, 2, 7,
      bgcolor       = color.new(color.black, 80),
      border_color  = color.new(color.white, 60),
      border_width  = 1)
@@ -103,3 +116,6 @@ if barstate.islast
     sess_col = in_session ? color.green : color.red
     sess_txt = in_session ? "ACTIVE" : "CLOSED"
     table.cell(info, 1, 5, sess_txt, text_color=sess_col, text_size=size.small)
+    table.cell(info, 0, 6, "Delta",      text_color=color.white,  text_size=size.small)
+    delta_col = delta > 0 ? color.green : delta < 0 ? color.red : color.silver
+    table.cell(info, 1, 6, na(delta) ? "N/A" : str.tostring(delta, format.volume), text_color=delta_col, text_size=size.small)

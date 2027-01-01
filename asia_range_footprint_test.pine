@@ -1,0 +1,125 @@
+//@version=6
+// TEST : le footprint (empreintes de volume) aide-t-il la cassure du range asiatique ?
+// Graphique COMEX:GC1! en M5 ou M15. Abonnement TradingView Premium ou Ultimate obligatoire.
+//
+// Range 1h-6h (Paris), premier côté cassé après 6h, stop = taille du range, sortie à 18h.
+// TOUS les trades sont pris : le tableau compare ensuite ceux que le footprint confirme et les autres.
+// Le résultat est compté en R depuis le bord du range, comme si l'ordre était déjà placé. Frais non compris.
+// Outil d'étude : l'historique footprint est court, donc peu de trades. Ne pas trader avec.
+strategy("Test range asiatique + footprint (GC1!)", "Asie + footprint", overlay=true, initial_capital=100000,
+     default_qty_type=strategy.fixed, default_qty_value=1, process_orders_on_close=true, margin_long=0, margin_short=0)
+
+int   ticksRow = input.int(5, "Taille d'une ligne du footprint (ticks)", minval=1)
+float volMin   = input.float(1.5, "Gros volume : x fois la moyenne de 20 bougies", minval=1, step=0.1)
+bool  useSize  = input.bool(false, "Garder seulement les ranges de 35 à 55 % (moins de trades)")
+
+if timeframe.in_seconds() > 900
+    runtime.error("Utiliser un graphique M5 ou M15.")
+
+const string TZ = "Europe/London"   // Paris - 1 h toute l'année
+int  oh   = hour(time, TZ)
+int  eh   = hour(time_close, TZ)
+int  dw   = dayofweek(time, TZ)
+bool week = dw != dayofweek.saturday and dw != dayofweek.sunday
+bool newDay = dayofmonth(time, TZ) != dayofmonth(time[1], TZ)
+float avgDay = request.security(syminfo.tickerid, "D", ta.sma(high - low, 14)[1], lookahead=barmerge.lookahead_on)
+
+// ─── RANGE ASIATIQUE ──────────────────────────────────────────────────────────
+var float aH = na
+var float aL = na
+var bool done = false
+if newDay
+    aH := na
+    aL := na
+    done := false
+if week and oh < 5
+    aH := na(aH) ? high : math.max(aH, high)
+    aL := na(aL) ? low : math.min(aL, low)
+float rng = aH - aL
+bool up = high > aH
+bool dn = low < aL
+
+// ─── FOOTPRINT DE LA BOUGIE ───────────────────────────────────────────────────
+footprint fp = request.footprint(ticksRow, 70, 300)
+bool hasFp = not na(fp)
+float delta = na
+float endDelta = na   // delta dans le quart extrême de la bougie, du côté de la cassure
+if hasFp
+    delta := fp.delta()
+    endDelta := 0.0
+    for r in fp.rows()
+        float mid = (r.up_price() + r.down_price()) / 2
+        if (up and mid > high - 0.25 * (high - low)) or (dn and mid < low + 0.25 * (high - low))
+            endDelta += r.buy_volume() - r.sell_volume()
+float relVol = volume / ta.sma(volume, 20)[1]
+
+// ─── TRADES ───────────────────────────────────────────────────────────────────
+var int   side  = 0
+var float edge  = na
+var float risk  = na
+var bool  okDelta = false
+var bool  okVol   = false
+var bool  okEnd   = false
+bool sizeOk = not useSize or (rng / avgDay >= 0.35 and rng / avgDay < 0.55)
+
+if week and oh >= 5 and eh < 17 and not done and not na(aH) and (up or dn)
+    done := true
+    if up != dn and hasFp and sizeOk and strategy.position_size == 0
+        side    := up ? 1 : -1
+        edge    := up ? aH : aL
+        risk    := rng
+        okDelta := delta * side > 0
+        okVol   := relVol >= volMin
+        okEnd   := endDelta * side > 0
+        strategy.entry(up ? "Achat" : "Vente", up ? strategy.long : strategy.short, comment=(okDelta ? "D+" : "D-") + (okVol ? " V+" : " V-") + (okEnd ? " F+" : " F-"))
+        strategy.exit("Stop", up ? "Achat" : "Vente", stop=edge - side * rng)
+if strategy.position_size != 0 and (eh >= 17 or not week)
+    strategy.close_all(comment="18h")
+
+// ─── STATISTIQUES PAR GROUPE ──────────────────────────────────────────────────
+var array<int>   cnt = array.new<int>(8, 0)
+var array<int>   win = array.new<int>(8, 0)
+var array<float> sum = array.new<float>(8, 0.0)
+
+add(int i, float r) =>
+    cnt.set(i, cnt.get(i) + 1)
+    win.set(i, win.get(i) + (r > 0 ? 1 : 0))
+    sum.set(i, sum.get(i) + r)
+
+if strategy.closedtrades > nz(strategy.closedtrades[1])
+    float r = (strategy.closedtrades.exit_price(strategy.closedtrades - 1) - edge) * side / risk
+    add(0, r)
+    add(okDelta ? 1 : 2, r)
+    add(okVol ? 3 : 4, r)
+    add(okEnd ? 5 : 6, r)
+    if okDelta and okVol and okEnd
+        add(7, r)
+
+// ─── AFFICHAGE ────────────────────────────────────────────────────────────────
+bool show = week and oh >= 5 and oh < 17
+plot(show ? aH : na, "Haut Asie", color.teal, 2, plot.style_linebr)
+plot(show ? aL : na, "Bas Asie", color.red, 2, plot.style_linebr)
+
+var table t = table.new(position.bottom_right, 4, 9, bgcolor=color.new(color.black, 10), border_width=1, border_color=color.new(color.gray, 60))
+
+line_(int row, string name, int i) =>
+    int n = cnt.get(i)
+    float avg = n > 0 ? sum.get(i) / n : na
+    t.cell(0, row, name, text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    t.cell(1, row, str.tostring(n), text_color=color.white, text_size=size.small)
+    t.cell(2, row, n > 0 ? str.tostring(100.0 * win.get(i) / n, "#") + " %" : "-", text_color=color.white, text_size=size.small)
+    t.cell(3, row, n > 0 ? str.tostring(avg, "0.00") + " R" : "-", text_color=n > 0 and avg > 0 ? color.lime : color.red, text_size=size.small)
+
+if barstate.islast
+    t.cell(0, 0, "Groupe", text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+    t.cell(1, 0, "Trades", text_color=color.silver, text_size=size.small)
+    t.cell(2, 0, "Gagnants", text_color=color.silver, text_size=size.small)
+    t.cell(3, 0, "Gain moyen", text_color=color.silver, text_size=size.small)
+    line_(1, "Tous", 0)
+    line_(2, "Delta dans le sens", 1)
+    line_(3, "Delta contraire", 2)
+    line_(4, "Gros volume", 3)
+    line_(5, "Volume faible", 4)
+    line_(6, "Sans absorption", 5)
+    line_(7, "Avec absorption", 6)
+    line_(8, "Les 3 confirmations", 7)

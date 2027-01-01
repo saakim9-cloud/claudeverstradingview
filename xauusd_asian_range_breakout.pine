@@ -7,7 +7,7 @@
 // - Directe : ordre pose sur le bord du range a 6h (reglage par defaut).
 // - Confirmation : une bougie 1h cloture hors du range, puis ordre limite sur le bord casse. Pas de retour = pas de trade.
 // Tests 2009 a novembre 2026, frais compris : Directe PF 1,40, +172R ; Confirmation PF 1,50, +133R. DEMO uniquement.
-strategy("Or - cassure range asiatique (6h Paris)", overlay = true, initial_capital = 10000,
+strategy("Or - cassure range asiatique (6h Paris)", overlay = true, initial_capital = 10000, max_labels_count = 200, max_lines_count = 200,
      default_qty_type = strategy.fixed, default_qty_value = 1,
      commission_type = strategy.commission.cash_per_contract, commission_value = 0.16,
      margin_long = 5, margin_short = 5) // 0,16 $ par once et par execution = 0,32 $ aller-retour
@@ -92,9 +92,15 @@ if at6
 // --- Mode confirmation : premier cote casse, cloture 1h dehors, puis ordre limite sur le bord
 var int  side  = 0      // 1 = haut casse en premier, -1 = bas, 2 = journee annulee
 var bool armed = false  // ordre limite deja pose aujourd'hui
+var line limitLine = na  // prix de l'ordre limite, prolonge jusqu'a l'execution ou 18h
 if newDay
     side  := 0
     armed := false
+    limitLine := na
+if armed and endH < 17 and strategy.position_size == 0 and not na(limitLine)
+    line.set_x2(limitLine, bar_index)
+else if armed
+    limitLine := na
 bool inTrade = week and openH >= 5 and endH < 17 and not na(aH)
 if mode == MODE_C and inTrade and sizeOk and not armed
     bool upBrk = high > aH
@@ -114,6 +120,12 @@ if mode == MODE_C and inTrade and sizeOk and not armed
         else
             strategy.entry("Vente", strategy.short, qty = qtyC, limit = aL, alert_message = "OR : VENTE executee" + txt)
             strategy.exit("Stop vente", "Vente", stop = aH, alert_message = "OR : stop vente touche")
+        // Etiquette des la confirmation ; l'ordre ne part que si le prix revient sur la ligne en pointilles
+        float limitPx = side == 1 ? aH : aL
+        float stopPx  = side == 1 ? aL : aH
+        label.new(bar_index, side == 1 ? low : high, (side == 1 ? "BUY" : "SELL") + " confirme\nLimite " + str.tostring(limitPx, "#.##") + "\nStop " + str.tostring(stopPx, "#.##"),
+             style = side == 1 ? label.style_label_up : label.style_label_down, color = side == 1 ? color.green : color.red, textcolor = color.white, size = size.small)
+        limitLine := line.new(bar_index, limitPx, bar_index + 1, limitPx, color = side == 1 ? color.green : color.red, style = line.style_dashed, width = 2)
         alert("OR : cassure confirmee en 1h. Ordre limite " + (side == 1 ? "ACHAT" : "VENTE") + txt, alert.freq_once_per_bar_close)
 
 // --- 18h Paris : on ferme tout

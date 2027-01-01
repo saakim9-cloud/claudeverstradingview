@@ -7,6 +7,9 @@
 // - Directe : ordre pose sur le bord du range a 6h (reglage par defaut).
 // - Confirmation : une bougie 1h cloture hors du range, puis ordre limite sur le bord casse. Pas de retour = pas de trade.
 // Tests 2009 a novembre 2026, frais compris : Directe PF 1,40, +172R ; Confirmation PF 1,50, +133R. DEMO uniquement.
+//
+// Lignes orange : haut et bas de lundi, affichees du mardi au vendredi. Simple information, aucun trade n'est change.
+// Cassure aussi au-dela du range de lundi : PF 1,59 (349 trades) contre 1,32 (510 trades). Piste a verifier, pas une preuve.
 strategy("Or - cassure range asiatique (6h Paris)", overlay = true, initial_capital = 10000, max_labels_count = 200, max_lines_count = 200,
      default_qty_type = strategy.fixed, default_qty_value = 1,
      commission_type = strategy.commission.cash_per_contract, commission_value = 0.16,
@@ -19,6 +22,7 @@ float minPct  = input.float(35, "Range minimum (% de l'amplitude moyenne)", minv
 float maxPct  = input.float(55, "Range maximum (% de l'amplitude moyenne)", minval = 1)
 int   nDays   = input.int(14, "Jours pour l'amplitude moyenne", minval = 5, maxval = 50)
 bool  useMa   = input.bool(false, "Garder seulement le sens de la tendance 20 jours")
+bool  showMon = input.bool(true, "Afficher le haut et le bas de lundi (information)")
 
 if timeframe.in_seconds() > 900
     runtime.error("Utiliser une unite de temps de 15 minutes ou moins.")
@@ -59,6 +63,20 @@ else
 if week and openH < 5
     aH := na(aH) ? high : math.max(aH, high)
     aL := na(aL) ? low : math.min(aL, low)
+
+// --- Haut et bas de lundi, utilisables du mardi au vendredi de la meme semaine (rien si lundi est ferie)
+var float monH = na
+var float monL = na
+var int   monT = na
+bool isMon = dow == dayofweek.monday
+if isMon
+    bool first = newDay or na(monT)
+    monH := first ? high : math.max(monH, high)
+    monL := first ? low : math.min(monL, low)
+    monT := first ? time : monT
+bool   monOk   = week and not isMon and not na(monT) and time - monT < 5 * 86400000
+string monUp   = not monOk ? "" : aH > monH ? "\nAu-dela de lundi" : "\nPas au-dela de lundi"
+string monDown = not monOk ? "" : aL < monL ? "\nAu-dela de lundi" : "\nPas au-dela de lundi"
 
 float avgDay = array.size(ranges) >= nDays ? array.avg(ranges) : na
 float rng    = aH - aL
@@ -123,10 +141,16 @@ if mode == MODE_C and inTrade and sizeOk and not armed
         // Etiquette des la confirmation ; l'ordre ne part que si le prix revient sur la ligne en pointilles
         float limitPx = side == 1 ? aH : aL
         float stopPx  = side == 1 ? aL : aH
-        label.new(bar_index, side == 1 ? low : high, (side == 1 ? "BUY" : "SELL") + " confirme\nLimite " + str.tostring(limitPx, "#.##") + "\nStop " + str.tostring(stopPx, "#.##"),
+        label.new(bar_index, side == 1 ? low : high, (side == 1 ? "BUY" : "SELL") + " confirme\nLimite " + str.tostring(limitPx, "#.##") + "\nStop " + str.tostring(stopPx, "#.##") + (showMon ? (side == 1 ? monUp : monDown) : ""),
              style = side == 1 ? label.style_label_up : label.style_label_down, color = side == 1 ? color.green : color.red, textcolor = color.white, size = size.small)
         limitLine := line.new(bar_index, limitPx, bar_index + 1, limitPx, color = side == 1 ? color.green : color.red, style = line.style_dashed, width = 2)
         alert("OR : cassure confirmee en 1h. Ordre limite " + (side == 1 ? "ACHAT" : "VENTE") + txt, alert.freq_once_per_bar_close)
+
+// --- Mode direct : etiquette a l'execution, avec la position par rapport a lundi
+if mode != MODE_C and showMon and strategy.position_size != 0 and strategy.position_size[1] == 0
+    bool isBuy = strategy.position_size > 0
+    label.new(bar_index, isBuy ? low : high, (isBuy ? "BUY" : "SELL") + (isBuy ? monUp : monDown),
+         style = isBuy ? label.style_label_up : label.style_label_down, color = isBuy ? color.green : color.red, textcolor = color.white, size = size.small)
 
 // --- 18h Paris : on ferme tout
 if endH >= 17 or not week
@@ -138,3 +162,5 @@ bool show = week and openH >= 5 and openH < 17
 plot(show ? aH : na, "Haut Asie", color = sizeOk ? color.teal : color.gray, style = plot.style_linebr, linewidth = 2)
 plot(show ? aL : na, "Bas Asie", color = sizeOk ? color.red : color.gray, style = plot.style_linebr, linewidth = 2)
 bgcolor(week and openH < 5 ? color.new(color.blue, 93) : na, title = "Range asiatique")
+plot(showMon and monOk ? monH : na, "Haut lundi", color = color.orange, style = plot.style_linebr)
+plot(showMon and monOk ? monL : na, "Bas lundi", color = color.orange, style = plot.style_linebr)

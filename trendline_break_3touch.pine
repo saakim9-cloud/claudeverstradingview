@@ -1,0 +1,131 @@
+//@version=6
+// Cassure de ligne de tendance, 3 touches (d'après l'image « Tori Trades »). Graphique 4 heures.
+//
+// VENTE (l'ACHAT est l'exact miroir) :
+// 1. Ligne d'action : 3 creux confirmés de plus en plus hauts, alignés, sur au moins une semaine (30 bougies),
+//    sans clôture sous la ligne entre le premier et le troisième.
+// 2. Ligne de sécurité : les deux derniers sommets confirmés, le second plus bas que le premier.
+// 3. Entrée : première clôture 4h sous la ligne d'action, si la ligne de sécurité est entre 0,5 et 2 ATR.
+// 4. Stop : la ligne de sécurité, qui descend avec le temps. Objectif : le premier creux de la ligne d'action.
+// TEST (Python, 2009 à novembre 2026, frais compris) : PERDANTE. Or PF 0,84 ; EURUSD PF 0,80. Pour étude seulement.
+// Les points ne sont utilisés qu'une fois confirmés : un signal affiché ne disparaît pas.
+strategy("Cassure de tendance 3 touches (4h)", "Trendline 3T", overlay=true, initial_capital=10000, max_lines_count=200, max_bars_back=600,
+     commission_type=strategy.commission.percent, commission_value=0.005, margin_long=0, margin_short=0)
+
+int   touches  = input.int(3, "Nombre de touches", options=[2, 3])
+int   pivLen   = input.int(3, "Bougies de chaque côté d'un creux ou sommet", minval=1)
+float tolAtr   = input.float(0.3, "Tolérance d'alignement (x ATR)", minval=0, step=0.1)
+int   minSpan  = input.int(30, "Longueur minimum de la ligne (bougies)", minval=5)
+int   maxSpan  = input.int(180, "Longueur maximum de la ligne (bougies)", minval=20, maxval=400)
+float minRisk  = input.float(0.5, "Distance min de la ligne de sécurité (x ATR)", minval=0.1, step=0.1)
+float maxRisk  = input.float(2.0, "Distance max de la ligne de sécurité (x ATR)", minval=0.2, step=0.1)
+float riskPct  = input.float(0.5, "Risque par trade (% du capital)", minval=0.05, step=0.05)
+
+if timeframe.in_seconds() != 14400
+    runtime.error("Cette stratégie fonctionne uniquement sur un graphique 4 heures.")
+
+float atr = ta.atr(14)
+
+type Pt
+    int   x
+    float y
+
+var array<Pt> lows  = array.new<Pt>()
+var array<Pt> highs = array.new<Pt>()
+
+lineAt(Pt a, Pt b, int x) => a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)
+
+// s = 1 : ligne haussière sous les creux ; s = -1 : ligne baissière au-dessus des sommets
+findLine(array<Pt> p, int s) =>
+    Pt best = na
+    int n = p.size()
+    if n >= touches
+        Pt c = p.get(n - 1)
+        for i = 0 to n - touches
+            Pt a = p.get(i)
+            int span = c.x - a.x
+            if span >= minSpan and span <= maxSpan and (c.y - a.y) * s > 0
+                bool ok = touches == 2
+                if touches == 3
+                    for j = i + 1 to n - 2
+                        Pt b = p.get(j)
+                        if math.abs(b.y - lineAt(a, c, b.x)) <= tolAtr * atr and (b.y - a.y) * s > 0 and (c.y - b.y) * s > 0
+                            ok := true
+                            break
+                if ok
+                    for x = a.x to c.x
+                        if (close[bar_index - x] - lineAt(a, c, x)) * s < -tolAtr * atr
+                            ok := false
+                            break
+                if ok
+                    best := a
+                    break
+    best
+
+push(array<Pt> p, float v) =>
+    p.push(Pt.new(bar_index - pivLen, v))
+    while p.size() > 0 and bar_index - p.first().x > maxSpan + 20
+        p.shift()
+
+float pl = ta.pivotlow(pivLen, pivLen)
+float ph = ta.pivothigh(pivLen, pivLen)
+
+var Pt upA = na
+var Pt upC = na
+var Pt dnA = na
+var Pt dnC = na
+
+if not na(pl)
+    push(lows, pl)
+    Pt a = findLine(lows, 1)
+    if not na(a)
+        upA := a
+        upC := lows.last()
+if not na(ph)
+    push(highs, ph)
+    Pt a = findLine(highs, -1)
+    if not na(a)
+        dnA := a
+        dnC := highs.last()
+
+// Ligne de sécurité figée à l'entrée
+var Pt sA = na
+var Pt sB = na
+var float target = na
+
+enter(int dir, Pt a, array<Pt> opp) =>
+    bool done = false
+    if opp.size() >= 2 and strategy.position_size == 0
+        Pt p1 = opp.get(opp.size() - 2)
+        Pt p2 = opp.last()
+        float stop = lineAt(p1, p2, bar_index + 1)
+        float dist = (close - stop) * dir
+        if (p2.y - p1.y) * dir > 0 and dist >= minRisk * atr and dist <= maxRisk * atr and (a.y - close) * dir > 0
+            strategy.entry(dir == 1 ? "Achat" : "Vente", dir == 1 ? strategy.long : strategy.short, qty=strategy.equity * riskPct / 100 / (dist * syminfo.pointvalue))
+            done := true
+    done
+
+if not na(upA)
+    if close < lineAt(upA, upC, bar_index)
+        if enter(-1, upA, highs)
+            sA := highs.get(highs.size() - 2)
+            sB := highs.last()
+            target := upA.y
+            line.new(upA.x, upA.y, bar_index, lineAt(upA, upC, bar_index), color=color.blue, width=2)
+            line.new(sA.x, sA.y, bar_index + 10, lineAt(sA, sB, bar_index + 10), color=color.orange, width=2)
+        upA := na
+if not na(dnA)
+    if close > lineAt(dnA, dnC, bar_index)
+        if enter(1, dnA, lows)
+            sA := lows.get(lows.size() - 2)
+            sB := lows.last()
+            target := dnA.y
+            line.new(dnA.x, dnA.y, bar_index, lineAt(dnA, dnC, bar_index), color=color.blue, width=2)
+            line.new(sA.x, sA.y, bar_index + 10, lineAt(sA, sB, bar_index + 10), color=color.orange, width=2)
+        dnA := na
+
+// Stop suiveur sur la ligne de sécurité, recalculé à chaque bougie
+if not na(sA)
+    float stop = lineAt(sA, sB, bar_index + 1)
+    strategy.exit("Sortie achat", "Achat", stop=stop, limit=target)
+    strategy.exit("Sortie vente", "Vente", stop=stop, limit=target)

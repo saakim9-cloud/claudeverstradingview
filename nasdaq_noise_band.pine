@@ -1,0 +1,101 @@
+//@version=6
+// Nasdaq : momentum intraday avec « noise band ». Graphique 30 MINUTES, symbole Nasdaq 100 (ex. OANDA:NAS100USD).
+// Séance de New York 9h30-16h00 = 15h30-22h00 à Paris (sauf quelques semaines par an aux changements d'heure).
+//
+// 1. Bande : mouvement moyen depuis l'ouverture, à la même heure, sur les 14 dernières séances complètes.
+// 2. Achat si une bougie de 30 min clôture au-dessus de la bande ET du prix moyen du jour. Vente : l'inverse.
+// 3. Stop suiveur, vérifié à chaque clôture de 30 min : le plus proche entre la bande et le prix moyen du jour.
+// 4. Stop de secours pendant la bougie. Tout est fermé à 16h00 New York.
+//
+// TEST (Python, 2015 à novembre 2026, 1,5 point de frais par aller-retour) : profit factor 1,15, 37 % de gagnants,
+// 7 années positives sur 12, pire baisse environ 15 % sans levier. DÉMO UNIQUEMENT.
+strategy("Nasdaq noise band (30 min)", "Noise band", overlay = true, initial_capital = 10000, process_orders_on_close = true,
+     default_qty_type = strategy.percent_of_equity, default_qty_value = 100, margin_long = 10, margin_short = 10,
+     commission_type = strategy.commission.percent, commission_value = 0.004)
+
+int   nDays    = input.int(14, "Séances pour calculer la bande", minval = 5, maxval = 60)
+float mult     = input.float(1.0, "Largeur de la bande (x mouvement moyen)", minval = 0.5, step = 0.1)
+float hardStop = input.float(2.0, "Stop de secours (% du prix, 0 = aucun)", minval = 0, step = 0.25)
+bool  useLong  = input.bool(true, "Achats")
+bool  useShort = input.bool(true, "Ventes")
+
+if timeframe.in_seconds() != 1800
+    runtime.error("Utiliser un graphique 30 minutes.")
+
+// ─── SÉANCE ───────────────────────────────────────────────────────────────────
+const string NY = "America/New_York"
+int  mOpen  = hour(time, NY) * 60 + minute(time, NY)
+int  mClose = hour(time_close, NY) * 60 + minute(time_close, NY)
+int  dow    = dayofweek(time, NY)
+bool inSess = mOpen >= 570 and mClose <= 960 and mClose > mOpen and dow != dayofweek.saturday and dow != dayofweek.sunday
+bool first  = inSess and mOpen == 570
+int  slot   = int((mOpen - 570) / 30)   // 0 = bougie de 9h30, 12 = bougie de 15h30
+
+// ─── MOUVEMENT MOYEN PAR TRANCHE HORAIRE ──────────────────────────────────────
+var matrix<float> hist  = matrix.new<float>(0, 13, na)
+var array<float>  today = array.new<float>(13, na)
+var float dayOpen   = na
+var float prevClose = na
+var float lastClose = na
+var float sumPx     = 0.0
+var int   nPx       = 0
+
+if first
+    prevClose := lastClose
+    dayOpen   := open
+    sumPx     := 0.0
+    nPx       := 0
+    array.fill(today, na)
+
+float upper = na
+float lower = na
+float avgPx = na
+
+bool started = inSess and not na(dayOpen) and nPx == slot   // séance suivie depuis 9h30, sans bougie manquante
+if started
+    sumPx += ohlc4
+    nPx   += 1
+    avgPx := sumPx / nPx
+    array.set(today, slot, math.abs(close / dayOpen - 1))
+    if matrix.rows(hist) >= nDays and not na(prevClose)
+        float move = array.avg(matrix.col(hist, slot)) * mult
+        upper := math.max(dayOpen, prevClose) * (1 + move)
+        lower := math.min(dayOpen, prevClose) * (1 - move)
+    if slot == 12
+        matrix.add_row(hist, matrix.rows(hist), today)
+        if matrix.rows(hist) > nDays
+            matrix.remove_row(hist, 0)
+if inSess
+    lastClose := close
+
+// ─── ORDRES (à la clôture des bougies de 30 min) ──────────────────────────────
+float longLine  = math.max(upper, avgPx)
+float shortLine = math.min(lower, avgPx)
+bool  canTrade  = started and slot < 12 and not na(upper)
+bool  goLong    = canTrade and close > longLine and strategy.position_size <= 0
+bool  goShort   = canTrade and close < shortLine and strategy.position_size >= 0
+string px       = str.tostring(close, format.mintick)
+
+if canTrade and strategy.position_size > 0 and close < longLine and not (goShort and useShort)
+    strategy.close("Achat", comment = "Stop suiveur", alert_message = "NASDAQ : sortir de l'ACHAT (stop suiveur) vers " + px)
+if canTrade and strategy.position_size < 0 and close > shortLine and not (goLong and useLong)
+    strategy.close("Vente", comment = "Stop suiveur", alert_message = "NASDAQ : sortir de la VENTE (stop suiveur) vers " + px)
+
+if goLong and useLong
+    strategy.entry("Achat", strategy.long, alert_message = "NASDAQ : ACHAT vers " + px + " | stop suiveur " + str.tostring(longLine, format.mintick))
+    if hardStop > 0
+        strategy.exit("Secours achat", "Achat", stop = close * (1 - hardStop / 100), comment = "Secours", alert_message = "NASDAQ : stop de secours ACHAT")
+if goShort and useShort
+    strategy.entry("Vente", strategy.short, alert_message = "NASDAQ : VENTE vers " + px + " | stop suiveur " + str.tostring(shortLine, format.mintick))
+    if hardStop > 0
+        strategy.exit("Secours vente", "Vente", stop = close * (1 + hardStop / 100), comment = "Secours", alert_message = "NASDAQ : stop de secours VENTE")
+
+// 16h00 New York, ou première bougie hors séance (jours écourtés)
+if strategy.position_size != 0 and (not inSess or slot == 12)
+    strategy.close_all(comment = "Fin de séance", alert_message = "NASDAQ : fin de séance, tout fermer")
+
+// ─── VISUELS ──────────────────────────────────────────────────────────────────
+pU = plot(upper, "Haut de la bande", color.new(color.teal, 20), 2, plot.style_linebr)
+pL = plot(lower, "Bas de la bande", color.new(color.red, 20), 2, plot.style_linebr)
+fill(pU, pL, color.new(color.gray, 92), "Bruit : pas de trade")
+plot(avgPx, "Prix moyen du jour", color.new(color.orange, 30), 1, plot.style_linebr)

@@ -17,6 +17,7 @@ lookback   = input.int(252,    "Momentum lookback (4H bars)", minval=10,        
 allocation = input.float(33.3, "Share of account for this symbol (%)", minval=1, maxval=100, group="Risk")
 target_vol = input.float(10.0, "Yearly volatility target (%)", minval=1, step=1,             group="Risk")
 max_lev    = input.float(3.0,  "Max leverage on that share", minval=0.1, step=0.5,           group="Risk")
+account    = input.float(10000, "Your real account balance (USD), for alert lots", minval=1, group="Risk")
 
 if timeframe.period != "240"
     runtime.error("Use this strategy on the 4H timeframe.")
@@ -30,8 +31,9 @@ go_short   = close < past_close
 bars_per_year = 252 * 6
 yearly_vol    = ta.stdev(math.log(close / close[1]), 60) * math.sqrt(bars_per_year)
 leverage      = math.min(target_vol / 100 / yearly_vol, max_lev)
-units         = strategy.convert_to_symbol(strategy.equity * allocation / 100 * leverage) / (close * syminfo.pointvalue)
-lots          = units / (str.contains(syminfo.ticker, "XAU") ? 100 : 100000)
+units_per_usd = strategy.convert_to_symbol(allocation / 100 * leverage) / (close * syminfo.pointvalue)
+units         = strategy.equity * units_per_usd
+lots          = account * units_per_usd / (str.contains(syminfo.ticker, "XAU") ? 100 : 100000)
 
 // ─── ORDERS + ALERTS (bar close, filled at the next open) ─────────────────────
 ready    = not na(past_close) and not na(units)
@@ -40,11 +42,11 @@ new_sell = ready and go_short and strategy.position_size >= 0
 
 if new_buy
     strategy.entry("Long", strategy.long, qty=units)
-    alert("BUY " + syminfo.ticker + " 4H momentum | price " + str.tostring(close, format.mintick) + " | close any short | size for the account set in the strategy: " + str.tostring(lots, "#.###") + " lots", alert.freq_once_per_bar_close)
+    alert("BUY " + syminfo.ticker + " 4H momentum | price " + str.tostring(close, format.mintick) + " | close any short | size for " + str.tostring(account) + " USD: " + str.tostring(lots, "#.###") + " lots", alert.freq_once_per_bar_close)
 
 if new_sell
     strategy.entry("Short", strategy.short, qty=units)
-    alert("SELL " + syminfo.ticker + " 4H momentum | price " + str.tostring(close, format.mintick) + " | close any long | size for the account set in the strategy: " + str.tostring(lots, "#.###") + " lots", alert.freq_once_per_bar_close)
+    alert("SELL " + syminfo.ticker + " 4H momentum | price " + str.tostring(close, format.mintick) + " | close any long | size for " + str.tostring(account) + " USD: " + str.tostring(lots, "#.###") + " lots", alert.freq_once_per_bar_close)
 
 // ─── PLOTS ────────────────────────────────────────────────────────────────────
 plot(past_close, "Close 252 bars ago", color=go_long ? color.green : color.red, linewidth=2)

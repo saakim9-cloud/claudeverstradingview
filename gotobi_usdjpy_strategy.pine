@@ -1,0 +1,51 @@
+//@version=6
+// Gotobi: Japanese companies buy USD before the 09:55 Tokyo fix on the 5th, 10th, 15th, 20th, 25th and 30th.
+// Sell USDJPY at 09:55 Tokyo (= 00:55 GMT all year), close at 10:20. A weekend date moves to the Friday before.
+// Use on the USDJPY 5m chart. Entry time matters: one minute late removes about two thirds of the profit.
+strategy("Gotobi Tokyo Fix (USDJPY)", "Gotobi", overlay = true, currency = currency.USD, initial_capital = 10000, commission_type = strategy.commission.percent, commission_value = 0.005, margin_long = 3, margin_short = 3)
+
+// ===== Inputs =====
+slPips  = input.float(30,    "Safety stop (pips)", minval = 5, step = 5)
+riskPct = input.float(0.5,   "Risk per trade %", minval = 0.1, step = 0.1) / 100
+account = input.float(10000, "Your real account balance (USD), for alert lots", minval = 1)
+tz      = "Asia/Tokyo"
+
+if timeframe.period != "5"
+    runtime.error("Use this strategy on the 5-minute timeframe.")
+
+// ===== Gotobi day (Tokyo date) =====
+isGotobiDate(int addDays) =>
+    int d = dayofmonth(time + addDays * 86400000, tz)
+    d % 5 == 0
+bool friday = dayofweek(time, tz) == dayofweek.friday
+bool gotobi = isGotobiDate(0) or (friday and (isGotobiDate(1) or isGotobiDate(2)))
+
+// A bar that closes at 09:55 gives a fill at the 09:55 open
+closesAt(int h, int m) => hour(time_close, tz) == h and minute(time_close, tz) == m
+bool warn   = gotobi and closesAt(9, 45)
+bool enter  = gotobi and closesAt(9, 55) and strategy.position_size == 0
+bool leave  = closesAt(10, 20) and strategy.position_size != 0
+
+// ===== Size for a USD account: risk in JPY / stop distance, 1 pip = 0.01 =====
+float stopDist = slPips * 0.01
+float unitsPer = riskPct * close / stopDist
+float lots     = account * unitsPer / 100000
+
+if enter
+    strategy.entry("S", strategy.short, qty = strategy.equity * unitsPer)
+    strategy.exit("XS", "S", stop = close + stopDist)
+if leave
+    strategy.close_all(comment = "10:20 Tokyo")
+
+// ===== Visuals =====
+bgcolor(gotobi and hour(time, tz) == 9 ? color.new(color.orange, 88) : na, title = "Gotobi morning")
+plotshape(enter, "Sell", shape.labeldown, location.abovebar, color.red,  text = "SELL", textcolor = color.white)
+plotshape(leave, "Exit", shape.labelup,   location.belowbar, color.gray, text = "EXIT", textcolor = color.white)
+
+// ===== Alerts (create one alert: "alert() function calls only") =====
+if warn
+    alert("USDJPY Gotobi: get ready, SELL in 10 minutes at 09:55 Tokyo (00:55 GMT) | size for " + str.tostring(account) + " USD: " + str.tostring(lots, "#.##") + " lots | stop " + str.tostring(slPips) + " pips", alert.freq_once_per_bar_close)
+if enter
+    alert("USDJPY Gotobi: SELL NOW " + str.tostring(close, format.mintick) + " | SL " + str.tostring(close + stopDist, format.mintick) + " | " + str.tostring(lots, "#.##") + " lots | close at 10:20 Tokyo (01:20 GMT)", alert.freq_once_per_bar_close)
+if leave
+    alert("USDJPY Gotobi: CLOSE the position now", alert.freq_once_per_bar_close)

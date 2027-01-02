@@ -1,0 +1,101 @@
+//@version=6
+// Cassure Asie - XAUUSD, graphique intraday (M15 conseillé, de M1 à H1).
+// Range : 0h-7h Londres (1h-8h Paris). Tendance : clôture de la veille contre EMA 50 journalière.
+// Entrée : première cassure du range, seulement dans le sens de la tendance. Si l'autre côté casse d'abord, pas de trade.
+// Stop : autre côté du range. Pas de TP. Sortie : 20h Londres (21h Paris).
+strategy("Cassure Asie (XAUUSD)", shorttitle = "Cassure Asie", overlay = true,
+     initial_capital = 1000, currency = currency.USD, pyramiding = 0,
+     process_orders_on_close = false, calc_on_every_tick = false,
+     margin_long = 1, margin_short = 1,
+     // 0.26 $ par once et par côté = spread 0.35 + commission et slippage 0.17 aller-retour. À ajuster à ton broker.
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.26)
+
+// ─── RÉGLAGES ────────────────────────────────────────────────────────────────
+int   finRange = input.int(7, "Fin du range (heure de Londres)", minval = 1, maxval = 12, group = "Stratégie")
+int   finJour  = input.int(20, "Sortie (heure de Londres)", minval = 13, maxval = 21, group = "Stratégie")
+int   lenEma   = input.int(50, "EMA journalière (tendance)", minval = 5, group = "Stratégie")
+bool  useLong  = input.bool(true, "Autoriser les achats", group = "Stratégie")
+bool  useShort = input.bool(true, "Autoriser les ventes", group = "Stratégie")
+float risque   = input.float(0.25, "Risque par trade (%)", minval = 0.05, maxval = 2, step = 0.05, group = "Risque")
+
+if not timeframe.isminutes or timeframe.multiplier > 60 or 60 % timeframe.multiplier != 0
+    runtime.error("Utilise un graphique entre M1 et H1 (M15 conseillé).")
+
+// ─── HEURES ET TENDANCE ──────────────────────────────────────────────────────
+string LON = "Europe/London"
+int  hOuv  = hour(time, LON)
+int  hClo  = hour(time_close, LON)
+bool newDay   = ta.change(dayofmonth(time, LON)) != 0
+bool inRange  = hOuv < finRange
+bool finAsie  = inRange and hClo >= finRange
+bool finTrade = hOuv < finJour and hClo >= finJour
+
+// Dernière journée terminée uniquement : [1] + lookahead_on = pas de repaint
+[dClose, dEma] = request.security(syminfo.tickerid, "1D", [close[1], ta.ema(close, lenEma)[1]], lookahead = barmerge.lookahead_on)
+bool hausse = dClose > dEma
+
+// ─── RANGE ASIATIQUE ─────────────────────────────────────────────────────────
+var float rHaut   = na
+var float rBas    = na
+var bool  attente = false // un ordre est placé et pas encore exécuté
+
+if newDay
+    rHaut := na
+    rBas  := na
+if inRange
+    rHaut := na(rHaut) ? high : math.max(rHaut, high)
+    rBas  := na(rBas) ? low : math.min(rBas, low)
+
+// Ordre exécuté depuis la dernière bougie (même s'il a déjà été stoppé)
+bool entreeFaite = attente and (strategy.position_size != 0 or strategy.closedtrades > nz(strategy.closedtrades[1]))
+if entreeFaite
+    attente := false
+
+// ─── ORDRES ──────────────────────────────────────────────────────────────────
+float taille = rHaut - rBas
+bool  pret   = finAsie and not na(dEma) and taille > 0 and strategy.position_size == 0
+float qty    = strategy.equity * risque / 100 / (taille * syminfo.pointvalue)
+bool  ordreL = pret and hausse and useLong
+bool  ordreS = pret and not hausse and useShort
+
+if ordreL
+    strategy.entry("Achat", strategy.long, qty = qty, stop = rHaut)
+    strategy.exit("Stop achat", "Achat", stop = rBas)
+    attente := true
+if ordreS
+    strategy.entry("Vente", strategy.short, qty = qty, stop = rBas)
+    strategy.exit("Stop vente", "Vente", stop = rHaut)
+    attente := true
+
+// L'autre côté casse en premier : journée annulée
+bool annule = attente and not inRange and (hausse ? low <= rBas : high >= rHaut)
+if annule
+    strategy.cancel_all()
+    attente := false
+
+// Fin de journée (ou nouveau jour si la séance s'est arrêtée plus tôt)
+bool fermer = (finTrade or newDay) and (attente or strategy.position_size != 0)
+if fermer
+    strategy.cancel_all()
+    strategy.close_all(comment = "Fin de journée")
+    attente := false
+
+// ─── ALERTES ─────────────────────────────────────────────────────────────────
+string sH = str.tostring(rHaut, format.mintick)
+string sB = str.tostring(rBas, format.mintick)
+if ordreL
+    alert(syminfo.ticker + " : place un BUY STOP à " + sH + ", stop loss " + sB + ". Valable jusqu'à 21h (Paris).", alert.freq_once_per_bar_close)
+if ordreS
+    alert(syminfo.ticker + " : place un SELL STOP à " + sB + ", stop loss " + sH + ". Valable jusqu'à 21h (Paris).", alert.freq_once_per_bar_close)
+if entreeFaite
+    alert(syminfo.ticker + " : ordre exécuté.", alert.freq_once_per_bar_close)
+if annule
+    alert(syminfo.ticker + " : l'autre côté a cassé en premier, annule l'ordre. Pas de trade aujourd'hui.", alert.freq_once_per_bar_close)
+if fermer
+    alert(syminfo.ticker + " : fin de journée, ferme la position et annule les ordres.", alert.freq_once_per_bar_close)
+
+// ─── AFFICHAGE ───────────────────────────────────────────────────────────────
+bool visible = not inRange and hOuv < finJour
+plot(visible ? rHaut : na, "Haut du range", hausse ? color.teal : color.gray, 2, plot.style_linebr)
+plot(visible ? rBas : na, "Bas du range", hausse ? color.gray : color.maroon, 2, plot.style_linebr)
+bgcolor(inRange ? color.new(color.blue, 93) : na, title = "Session Asie")

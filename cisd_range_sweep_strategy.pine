@@ -1,0 +1,80 @@
+//@version=6
+// Range -> liquidity sweep -> range break -> retest, at a daily level. Intended for 30m / 1H.
+strategy(
+     title             = "CISD Range Sweep (XAUUSD)",
+     overlay           = true,
+     default_qty_type  = strategy.percent_of_equity,
+     default_qty_value = 5,
+     commission_type   = strategy.commission.percent,
+     commission_value  = 0.07,
+     slippage          = 3)
+
+// ─── INPUTS ───────────────────────────────────────────────────────────────────
+box_len  = input.int(5,     "Range candles", minval=3,                     group="Setup")
+box_atr  = input.float(2.0, "Max range height (ATR)", step=0.1,            group="Setup")
+zone_tol = input.float(0.5, "Max distance to daily level (daily ATR)", step=0.1, group="Setup")
+max_wait = input.int(10,    "Max bars to wait for break, then for retest", group="Setup")
+sl_buf   = input.float(0.1, "Stop buffer beyond sweep wick (ATR)", step=0.1, group="Risk Management")
+rr       = input.float(2.0, "Take profit (R)", step=0.1,                   group="Risk Management")
+
+// ─── DAILY LEVELS (last 3 confirmed swing highs and lows) ─────────────────────
+f_daily() =>
+    ph = ta.pivothigh(high, 3, 3)
+    pl = ta.pivotlow(low, 3, 3)
+    [ta.valuewhen(not na(ph), ph, 0)[1], ta.valuewhen(not na(ph), ph, 1)[1], ta.valuewhen(not na(ph), ph, 2)[1], ta.valuewhen(not na(pl), pl, 0)[1], ta.valuewhen(not na(pl), pl, 1)[1], ta.valuewhen(not na(pl), pl, 2)[1], ta.atr(14)[1]]
+
+// [1] + lookahead_on = previous closed day only, so no repainting
+[h0, h1, h2, l0, l1, l2, d_atr] = request.security(syminfo.tickerid, "D", f_daily(), lookahead=barmerge.lookahead_on)
+
+near(float price, float level) => not na(level) and math.abs(price - level) <= zone_tol * d_atr
+in_zone(float price) => near(price, h0) or near(price, h1) or near(price, h2) or near(price, l0) or near(price, l1) or near(price, l2)
+
+// ─── RANGE + SWEEP ────────────────────────────────────────────────────────────
+atr      = ta.atr(14)
+box_high = ta.highest(high, box_len)[1]
+box_low  = ta.lowest(low, box_len)[1]
+is_box   = box_high - box_low <= box_atr * atr[1]
+
+sweep_up   = is_box and in_zone(box_high) and high > box_high and close < box_high and low  >= box_low
+sweep_down = is_box and in_zone(box_low)  and low  < box_low  and close > box_low  and high <= box_high
+
+// ─── STATE MACHINE ────────────────────────────────────────────────────────────
+var int   stage  = 0   // 0 = idle, 1 = swept, 2 = broken, limit order waiting for the retest
+var int   dir    = 0   // 1 = long, -1 = short
+var float edge   = na  // range side that must break, then entry price
+var float wick   = na  // extreme of the sweep
+var int   start  = na
+
+filled = strategy.position_size != 0 or strategy.closedtrades > nz(strategy.closedtrades[1])
+broke  = false
+
+if stage == 2 and filled
+    stage := 0
+else if stage > 0 and (dir * (close - wick) < 0 or bar_index - start > max_wait)
+    strategy.cancel_all()
+    stage := 0
+else if stage == 1
+    wick := dir == 1 ? math.min(wick, low) : math.max(wick, high)
+    if dir * (close - edge) > 0
+        broke := true
+        stage := 2
+        start := bar_index
+        sl = wick - dir * sl_buf * atr
+        tp = edge + dir * rr * math.abs(edge - sl)
+        strategy.entry("CISD", dir == 1 ? strategy.long : strategy.short, limit=edge)
+        strategy.exit("Exit", "CISD", stop=sl, limit=tp)
+else if stage == 0 and strategy.position_size == 0 and (sweep_up or sweep_down)
+    stage := 1
+    dir   := sweep_up ? -1 : 1
+    edge  := sweep_up ? box_low : box_high
+    wick  := sweep_up ? high : low
+    start := bar_index
+
+// ─── PLOTS ────────────────────────────────────────────────────────────────────
+new_sweep = stage == 1 and stage[1] != 1
+plotshape(new_sweep and dir == -1, "Sweep High", shape.triangledown, location.abovebar, color.orange, text="Sweep")
+plotshape(new_sweep and dir == 1,  "Sweep Low",  shape.triangleup,   location.belowbar, color.orange, text="Sweep")
+plotshape(broke and dir == -1, "Break Down", shape.labeldown, location.abovebar, color.red,   text="SELL limit", textcolor=color.white)
+plotshape(broke and dir == 1,  "Break Up",   shape.labelup,   location.belowbar, color.green, text="BUY limit",  textcolor=color.white)
+plot(stage > 0 ? edge : na, "Entry level", color.blue, 2, plot.style_linebr)
+plot(stage > 0 ? wick : na, "Sweep wick",  color.red,  1, plot.style_linebr)
